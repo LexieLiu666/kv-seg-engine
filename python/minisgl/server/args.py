@@ -11,11 +11,28 @@ from minisgl.scheduler import SchedulerConfig
 from minisgl.utils import init_logger
 
 
+def _parse_cuda_graph_bs(raw: str) -> List[int]:
+    values: List[int] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        value = int(item)
+        if value < 1:
+            raise argparse.ArgumentTypeError("--cuda-graph-bs values must be positive")
+        values.append(value)
+    if not values:
+        raise argparse.ArgumentTypeError("--cuda-graph-bs must contain at least one value")
+    return sorted(set(values))
+
+
 @dataclass(frozen=True)
 class ServerArgs(SchedulerConfig):
     server_host: str = "127.0.0.1"
     server_port: int = 1919
     num_tokenizer: int = 0
+    preserve_assistant_think: bool = True
+    debug_rendered_prompt: bool = False
     silent_output: bool = False
 
     @property
@@ -62,7 +79,6 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         EngineConfig instance with parsed arguments
     """
     from minisgl.attention import validate_attn_backend
-    from minisgl.kvcache import SUPPORTED_CACHE_MANAGER
     from minisgl.moe import SUPPORTED_MOE_BACKENDS
 
     parser = argparse.ArgumentParser(description="MiniSGL Server Arguments")
@@ -152,6 +168,15 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         default=ServerArgs.cuda_graph_max_bs,
         help="The maximum batch size for CUDA graph capture. None means auto-tuning based on the GPU memory.",
     )
+    parser.add_argument(
+        "--cuda-graph-bs",
+        type=_parse_cuda_graph_bs,
+        default=ServerArgs.cuda_graph_bs,
+        help=(
+            "Comma-separated explicit CUDA graph batch sizes to capture. "
+            "Overrides --cuda-graph-max-bs when set."
+        ),
+    )
 
     parser.add_argument(
         "--num-tokenizer",
@@ -162,12 +187,138 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--preserve-assistant-think",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.preserve_assistant_think,
+        help="Use a Qwen3-style chat template that preserves historical assistant <think> blocks.",
+    )
+
+    parser.add_argument(
+        "--debug-rendered-prompt",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.debug_rendered_prompt,
+        help="Log the final rendered prompt in the tokenizer process before tokenization.",
+    )
+
+    parser.add_argument(
         "--max-prefill-length",
         "--max-extend-length",
         type=int,
         dest="max_extend_tokens",
         default=ServerArgs.max_extend_tokens,
         help="Chunk Prefill maximum chunk size in tokens.",
+    )
+
+    parser.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=ServerArgs.prefill_chunk_size,
+        help=(
+            "Optional per-request prefill chunk cap. 0 means each request can use the "
+            "full max-prefill-length budget."
+        ),
+    )
+
+    parser.add_argument(
+        "--eviction-plan",
+        type=str,
+        default=ServerArgs.eviction_plan,
+        help=(
+            "Session KV eviction plan preset. Supported: none, identity, "
+            "streamingllm, streamingllm-512, streamingllm-1024, "
+            "snapkv, snapkv-1024, snapkv-2048, snapkv-4096, snapkv-6114, "
+            "snapkv-8192, snapkv-<budget>-obs<window>, or "
+            "snapkv-<budget>-obs<window>-pool<kernel>; r1kv supports "
+            "r1kv-<budget>-obs<window>-pool<kernel>. "
+            "none bypasses eviction/compaction logic entirely. Trigger timing "
+            "is controlled by compact-* flags."
+        ),
+    )
+
+    parser.add_argument(
+        "--compact-interval",
+        type=int,
+        default=ServerArgs.compact_interval,
+        help="Compact every N generated tokens during decode. 0 disables interval compaction.",
+    )
+
+    parser.add_argument(
+        "--compact-after-prefill",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.compact_after_prefill,
+        help="Run compact after the first generated token, i.e. after prefill is materialized.",
+    )
+
+    parser.add_argument(
+        "--compact-before-park",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.compact_before_park,
+        help="Run compact before parking a finished session request.",
+    )
+
+    parser.add_argument(
+        "--compact-aware-kv-reserve",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.compact_aware_kv_reserve,
+        help=(
+            "Reserve decode KV only until the next compact point when eviction "
+            "compaction is active."
+        ),
+    )
+
+    parser.add_argument(
+        "--compact-aware-prefill-reserve",
+        action=argparse.BooleanOptionalAction,
+        default=ServerArgs.compact_aware_prefill_reserve,
+        help=(
+            "Reserve only the current prefill chunk for prompt admission when "
+            "compact-aware KV reserve is enabled."
+        ),
+    )
+
+    parser.add_argument(
+        "--compact-debug",
+        action="store_true",
+        default=ServerArgs.compact_debug,
+        help="Write compact debug NPZ artifacts. Disabled by default for benchmarks.",
+    )
+
+    parser.add_argument(
+        "--compact-debug-dir",
+        type=str,
+        default=ServerArgs.compact_debug_dir,
+        help="Directory for compact debug JSONL/NPZ artifacts.",
+    )
+
+    parser.add_argument(
+        "--compact-debug-jsonl",
+        action="store_true",
+        default=ServerArgs.compact_debug_jsonl,
+        help="Write compact debug JSONL summaries. Disabled by default for benchmarks.",
+    )
+
+    parser.add_argument(
+        "--compact-debug-max-items",
+        type=int,
+        default=ServerArgs.compact_debug_max_items,
+        help="Reserved sampling limit for compact debug artifacts; 0 means full artifacts.",
+    )
+
+    parser.add_argument(
+        "--eviction-trace",
+        action="store_true",
+        default=ServerArgs.eviction_trace,
+        help=(
+            "Write lightweight eviction trace JSONL plus NPZ keep/drop logical-position "
+            "artifacts. Disabled by default for benchmarks."
+        ),
+    )
+
+    parser.add_argument(
+        "--eviction-trace-dir",
+        type=str,
+        default=ServerArgs.eviction_trace_dir,
+        help="Directory for eviction trace JSONL/NPZ artifacts.",
     )
 
     parser.add_argument(
@@ -203,14 +354,6 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
-        "--cache-type",
-        type=str,
-        default=ServerArgs.cache_type,
-        choices=SUPPORTED_CACHE_MANAGER.supported_names(),
-        help="The KV cache management strategy.",
-    )
-
-    parser.add_argument(
         "--moe-backend",
         default=ServerArgs.moe_backend,
         choices=["auto"] + SUPPORTED_MOE_BACKENDS.supported_names(),
@@ -230,6 +373,7 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     run_shell |= kwargs.pop("shell_mode")
     if run_shell:
         kwargs["cuda_graph_max_bs"] = 1
+        kwargs["cuda_graph_bs"] = [1]
         kwargs["max_running_req"] = 1
         kwargs["silent_output"] = True
 

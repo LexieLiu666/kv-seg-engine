@@ -34,8 +34,18 @@ class UserMsg(BaseBackendMsg):
     uid: int
     input_ids: torch.Tensor  # CPU 1D int32 tensor
     sampling_params: SamplingParams
+    session_id: str = ""
+    rendered_text: str | None = None
+    phase_ids: torch.Tensor | None = None
+    semantic_phase_ids: torch.Tensor | None = None
 
 
 @dataclass
 class AbortBackendMsg(BaseBackendMsg):
     uid: int
+
+
+@dataclass
+class CloseSessionBackendMsg(BaseBackendMsg):
+    uid: int
+    session_id: str

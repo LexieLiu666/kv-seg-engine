@@ -2,29 +2,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Literal, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException
 from minisgl.core import SamplingParams
 from minisgl.env import ENV
 from minisgl.message import (
-    AbortMsg,
     BaseFrontendMsg,
     BaseTokenizerMsg,
     BatchFrontendMsg,
+    CloseSessionMsg,
     TokenizeMsg,
     UserReply,
 )
 from minisgl.utils import ZmqAsyncPullQueue, ZmqAsyncPushQueue, init_logger
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import WordCompleter
-from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
+from pydantic import BaseModel, ConfigDict, Field
 
 from .args import ServerArgs
 
@@ -53,12 +52,20 @@ def _unwrap_msg(msg: BaseFrontendMsg) -> List[UserReply]:
 class GenerateRequest(BaseModel):
     prompt: str
     max_tokens: int
+    session_id: str | None = None
+    close_session: bool = False
     ignore_eos: bool = False
 
 
 class Message(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str
+    model_config = ConfigDict(extra="allow")
+
+    role: str
+    content: Any = None
+    tool_calls: List[Dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+    reasoning_content: str | None = None
 
 
 class OpenAICompletionRequest(BaseModel):
@@ -68,6 +75,8 @@ class OpenAICompletionRequest(BaseModel):
 
     prompt: str | None = None
     messages: List[Message] | None = None
+    tools: List[Dict[str, Any]] | None = None
+    tool_choice: Any = None
 
     max_tokens: int = 16
     temperature: float = 1.0
@@ -81,6 +90,65 @@ class OpenAICompletionRequest(BaseModel):
     frequency_penalty: float = 0.0
 
     ignore_eos: bool = False
+    session_id: str | None = None
+    close_session: bool = False
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def _json_dumps(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _message_to_chat_template_dict(message: Message) -> Dict[str, Any]:
+    return message.model_dump(exclude_none=True)
+
+
+def _parse_qwen3_tool_calls(text: str, uid: int) -> tuple[str | None, List[Dict[str, Any]]]:
+    tool_calls: List[Dict[str, Any]] = []
+
+    for idx, match in enumerate(_TOOL_CALL_RE.finditer(text)):
+        raw_call = match.group(1).strip()
+        try:
+            parsed = json.loads(raw_call)
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse tool_call JSON for user %s: %s", uid, raw_call)
+            continue
+        if not isinstance(parsed, dict):
+            logger.warning("Ignoring non-object tool_call for user %s: %s", uid, raw_call)
+            continue
+
+        function = parsed.get("function", parsed)
+        if not isinstance(function, dict):
+            logger.warning("Ignoring tool_call with non-object function for user %s: %s", uid, raw_call)
+            continue
+        name = function.get("name") or function.get("tool")
+        if not name:
+            logger.warning("Ignoring tool_call without function name for user %s: %s", uid, raw_call)
+            continue
+        arguments = function.get("arguments", function.get("parameters", {}))
+        if not isinstance(arguments, str):
+            arguments = _json_dumps(arguments)
+
+        tool_calls.append(
+            {
+                "id": parsed.get("id") or f"call_{uid}_{idx}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments,
+                },
+            }
+        )
+
+    if not tool_calls:
+        return text, tool_calls
+
+    content = _TOOL_CALL_RE.sub("", text).strip()
+    if tool_calls and not content:
+        content = None
+    return content, tool_calls
 
 
 class ModelCard(BaseModel):
@@ -134,79 +202,33 @@ class FrontendManager:
     async def wait_for_ack(self, uid: int):
         event = self.event_map[uid]
 
-        while True:
-            await event.wait()
-            event.clear()
-
-            pending = self.ack_map[uid]
-            self.ack_map[uid] = []
-            ack = None
-            for ack in pending:
-                yield ack
-            if ack and ack.finished:
-                break
-
-        del self.ack_map[uid]
-        del self.event_map[uid]
-
-    async def stream_generate(self, uid: int):
-        async for ack in self.wait_for_ack(uid):
-            yield f"data: {ack.incremental_output}\n".encode()
-            if ack.finished:
-                break
-        yield "data: [DONE]\n".encode()
-        logger.debug("Finished streaming response for user %s", uid)
-
-    async def stream_chat_completions(self, uid: int):
-        first_chunk = True
-        async for ack in self.wait_for_ack(uid):
-            delta = {}
-            if first_chunk:
-                delta["role"] = "assistant"
-                first_chunk = False
-            if ack.incremental_output:
-                delta["content"] = ack.incremental_output
-
-            chunk = {
-                "id": f"cmpl-{uid}",
-                "object": "text_completion.chunk",
-                "choices": [{"delta": delta, "index": 0, "finish_reason": None}],
-            }
-            yield f"data: {json.dumps(chunk)}\n\n".encode()
-
-            if ack.finished:
-                break
-
-        # send final finish_reason
-        end_chunk = {
-            "id": f"cmpl-{uid}",
-            "object": "text_completion.chunk",
-            "choices": [{"delta": {}, "index": 0, "finish_reason": "stop"}],
-        }
-        yield f"data: {json.dumps(end_chunk)}\n\n".encode()
-        yield b"data: [DONE]\n\n"
-        logger.debug("Finished streaming response for user %s", uid)
-
-    async def stream_with_cancellation(self, generator, request: Request, uid: int):
         try:
-            async for chunk in generator:
-                # detect if the client has disconnected
-                if await request.is_disconnected():
-                    logger.info("Client disconnected for user %s", uid)
-                    raise asyncio.CancelledError
-                yield chunk
-        except asyncio.CancelledError:
-            asyncio.create_task(self.abort_user(uid))
-            raise
+            while True:
+                await event.wait()
+                event.clear()
 
-    async def abort_user(self, uid: int):
-        await asyncio.sleep(0.1)
-        if uid in self.ack_map:
-            del self.ack_map[uid]
-        if uid in self.event_map:
-            del self.event_map[uid]
-        logger.warning("Aborting request for user %s", uid)
-        await self.send_one(AbortMsg(uid=uid))
+                pending = self.ack_map[uid]
+                self.ack_map[uid] = []
+                ack = None
+                for ack in pending:
+                    if ack.error:
+                        raise HTTPException(status_code=ack.status_code or 500, detail=ack.error)
+                    yield ack
+                if ack and ack.finished:
+                    break
+        finally:
+            self.ack_map.pop(uid, None)
+            self.event_map.pop(uid, None)
+
+    async def collect_output(self, uid: int) -> str:
+        output = []
+        async for ack in self.wait_for_ack(uid):
+            if ack.incremental_output:
+                output.append(ack.incremental_output)
+            if ack.finished:
+                break
+        logger.debug("Finished non-streaming response for user %s", uid)
+        return "".join(output)
 
     def shutdown(self):
         self.send_tokenizer.stop()
@@ -226,25 +248,29 @@ app = FastAPI(title="MiniSGL API Server", version="0.0.1", lifespan=lifespan)
 
 
 @app.post("/generate")
-async def generate(req: GenerateRequest, request: Request):
+async def generate(req: GenerateRequest):
     logger.debug("Received generate request %s", req)
     state = get_global_state()
+    if not req.session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
     uid = state.new_user()
+    if req.close_session:
+        await state.send_one(CloseSessionMsg(uid=uid, session_id=req.session_id))
+        await state.collect_output(uid)
+        return {"session_id": req.session_id, "closed": True}
     await state.send_one(
         TokenizeMsg(
             uid=uid,
             text=req.prompt,
+            session_id=req.session_id,
             sampling_params=SamplingParams(
                 ignore_eos=req.ignore_eos,
                 max_tokens=req.max_tokens,
             ),
         )
     )
-
-    return StreamingResponse(
-        state.stream_with_cancellation(state.stream_generate(uid), request, uid),
-        media_type="text/event-stream",
-    )
+    output = await state.collect_output(uid)
+    return {"text": output, "session_id": req.session_id}
 
 
 @app.api_route("/v1", methods=["GET", "POST", "HEAD", "OPTIONS"])
@@ -253,10 +279,33 @@ async def v1_root():
 
 
 @app.post("/v1/chat/completions")
-async def v1_completions(req: OpenAICompletionRequest, request: Request):
+async def v1_completions(req: OpenAICompletionRequest):
     state = get_global_state()
+    if not req.session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    if req.stream:
+        raise HTTPException(status_code=400, detail="streaming is not supported")
+    if req.close_session:
+        uid = state.new_user()
+        await state.send_one(CloseSessionMsg(uid=uid, session_id=req.session_id))
+        await state.collect_output(uid)
+        return {
+            "id": f"chatcmpl-{uid}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "stop",
+                }
+            ],
+            "session_id": req.session_id,
+            "closed": True,
+        }
     if req.messages:
-        prompt = [msg.model_dump() for msg in req.messages]
+        prompt = [_message_to_chat_template_dict(msg) for msg in req.messages]
     else:
         assert req.prompt is not None, "Either 'messages' or 'prompt' must be provided"
         prompt = req.prompt
@@ -267,6 +316,8 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
         TokenizeMsg(
             uid=uid,
             text=prompt,
+            tools=req.tools,
+            session_id=req.session_id,
             sampling_params=SamplingParams(
                 ignore_eos=req.ignore_eos,
                 max_tokens=req.max_tokens,
@@ -277,18 +328,17 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
         )
     )
 
-    if req.stream:
-        return StreamingResponse(
-            state.stream_with_cancellation(state.stream_chat_completions(uid), request, uid),
-            media_type="text/event-stream",
-        )
-
-    # Non-streaming: collect all chunks and return a single JSON response
-    full_content = ""
-    async for ack in state.wait_for_ack(uid):
-        full_content += ack.incremental_output
-        if ack.finished:
-            break
+    output = await state.collect_output(uid)
+    content, tool_calls = _parse_qwen3_tool_calls(output, uid)
+    message: Dict[str, Any] = {
+        "role": "assistant",
+        "content": content,
+        "raw_content": output,
+    }
+    finish_reason = "stop"
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
 
     return {
         "id": f"chatcmpl-{uid}",
@@ -298,8 +348,8 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": full_content},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason,
             }
         ],
         "usage": {
@@ -316,10 +366,10 @@ async def available_models():
     return ModelList(data=[ModelCard(id=state.config.model_path, root=state.config.model_path)])
 
 
-async def shell_completion(req: OpenAICompletionRequest):
+async def shell_completion(req: OpenAICompletionRequest) -> str:
     state = get_global_state()
     assert req.messages is not None, "Shell completion only supports chat-completions"
-    prompt = [msg.model_dump() for msg in req.messages]
+    prompt = [_message_to_chat_template_dict(msg) for msg in req.messages]
 
     # TODO: support more sampling parameters
     uid = state.new_user()
@@ -327,6 +377,8 @@ async def shell_completion(req: OpenAICompletionRequest):
         TokenizeMsg(
             uid=uid,
             text=prompt,
+            tools=req.tools,
+            session_id=req.session_id or "shell",
             sampling_params=SamplingParams(
                 ignore_eos=req.ignore_eos,
                 max_tokens=req.max_tokens,
@@ -336,16 +388,7 @@ async def shell_completion(req: OpenAICompletionRequest):
             ),
         )
     )
-
-    async def _abort():
-        await state.abort_user(uid)
-
-    return StreamingResponse(
-        state.stream_generate(uid),
-        media_type="text/event-stream",
-        background=BackgroundTask(lambda: _abort),
-    )
-
+    return await state.collect_output(uid)
 
 
 async def shell():
@@ -378,20 +421,10 @@ async def shell():
                 top_k=ENV.SHELL_TOP_K.value,
                 top_p=ENV.SHELL_TOP_P.value,
                 temperature=ENV.SHELL_TEMPERATURE.value,
-                stream=True,
+                session_id="shell",
             )
-            cur_msg = ""
-            async for chunk in (await shell_completion(req)).body_iterator:
-                msg = chunk.decode()  # type: ignore
-                assert msg.startswith("data: "), msg
-                msg = msg[6:]
-                assert msg.endswith("\n"), msg
-                msg = msg[:-1]
-                if msg == "[DONE]":
-                    continue
-                cur_msg += msg
-                print(msg, end="", flush=True)
-            print("", flush=True)
+            cur_msg = await shell_completion(req)
+            print(cur_msg, flush=True)
             history.append((cmd, cur_msg))
     except EOFError:
         # user pressed Ctrl-D

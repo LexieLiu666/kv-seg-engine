@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, List
 import torch
 from minisgl.core import Batch, Req, get_global_ctx
 from minisgl.distributed import get_tp_info
+from minisgl.eviction.query_ring import QueryRingMetadata
 from minisgl.utils import init_logger
 from tqdm import tqdm
 
@@ -22,6 +23,12 @@ class GraphCaptureBuffer:
     input_ids: torch.Tensor
     out_loc: torch.Tensor
     positions: torch.Tensor
+    stage_ids: torch.Tensor
+    query_ring_table_indices: torch.Tensor
+    query_ring_stage_ids: torch.Tensor
+    query_ring_locations: torch.Tensor
+    query_ring_positions: torch.Tensor
+    query_ring_source_indices: torch.Tensor
     logits: torch.Tensor
 
     @classmethod
@@ -30,6 +37,12 @@ class GraphCaptureBuffer:
             input_ids=torch.zeros(bs, dtype=torch.int32, device=device),
             out_loc=torch.zeros(bs, dtype=torch.int32, device=device),
             positions=torch.zeros(bs, dtype=torch.int32, device=device),
+            stage_ids=torch.zeros(bs, dtype=torch.int32, device=device),
+            query_ring_table_indices=torch.zeros(bs, dtype=torch.long, device=device),
+            query_ring_stage_ids=torch.zeros(bs, dtype=torch.long, device=device),
+            query_ring_locations=torch.zeros(bs, dtype=torch.long, device=device),
+            query_ring_positions=torch.zeros(bs, dtype=torch.int32, device=device),
+            query_ring_source_indices=torch.arange(bs, dtype=torch.long, device=device),
             logits=torch.empty(bs, vocab_size, dtype=torch.float32, device=device),
         )
 
@@ -38,12 +51,42 @@ class GraphCaptureBuffer:
         batch.input_ids = self.input_ids[_slice]
         batch.out_loc = self.out_loc[_slice]
         batch.positions = self.positions[_slice]
+        batch.stage_ids = self.stage_ids[_slice]
+        batch.query_ring_metadata = QueryRingMetadata(
+            table_indices_by_token=self.query_ring_table_indices[_slice],
+            stage_ids_by_token=self.query_ring_stage_ids[_slice],
+            ring_locations_by_token=self.query_ring_locations[_slice],
+            positions_by_token=self.query_ring_positions[_slice],
+            source_token_indices=self.query_ring_source_indices[_slice],
+        )
 
     def copy_from(self, batch: Batch) -> None:
         _slice = slice(batch.padded_size)
         self.input_ids[_slice] = batch.input_ids
         self.out_loc[_slice] = batch.out_loc
         self.positions[_slice] = batch.positions
+        self.stage_ids[_slice] = batch.stage_ids
+        if (
+            batch.query_ring_metadata is not None
+            and batch.query_ring_metadata.table_indices_by_token.numel() == batch.padded_size
+        ):
+            self.query_ring_table_indices[_slice] = batch.query_ring_metadata.table_indices_by_token
+            self.query_ring_stage_ids[_slice] = batch.query_ring_metadata.stage_ids_by_token
+            self.query_ring_locations[_slice] = batch.query_ring_metadata.ring_locations_by_token
+            self.query_ring_positions[_slice] = batch.query_ring_metadata.positions_by_token
+            self.query_ring_source_indices[_slice] = (
+                batch.query_ring_metadata.source_token_indices
+            )
+        else:
+            self.query_ring_table_indices[_slice].zero_()
+            self.query_ring_stage_ids[_slice].zero_()
+            self.query_ring_locations[_slice].zero_()
+            self.query_ring_positions[_slice].zero_()
+            self.query_ring_source_indices[_slice] = torch.arange(
+                batch.padded_size,
+                dtype=torch.long,
+                device=self.query_ring_source_indices.device,
+            )
 
 
 def _determine_cuda_graph_bs(
@@ -147,7 +190,12 @@ class GraphRunner:
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
-        return batch.is_decode and batch.size <= self.max_graph_bs
+        if not (batch.is_decode and batch.size <= self.max_graph_bs):
+            return False
+        return (
+            batch.query_ring_metadata is None
+            or batch.query_ring_metadata.table_indices_by_token.numel() == batch.padded_size
+        )
 
     def replay(self, batch: Batch) -> torch.Tensor:
         assert self.can_use_cuda_graph(batch)

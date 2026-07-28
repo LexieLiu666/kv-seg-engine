@@ -88,7 +88,7 @@ class FlashInferBackend(BaseAttnBackend):
         self.kvcache = get_global_ctx().kv_cache
         self.device = self.kvcache.device
         self.float_workspace_buffer = torch.empty(
-            128 * 1024 * 1024, dtype=torch.uint8, device=self.device
+            256 * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
         self.prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
             self.float_workspace_buffer,
@@ -193,7 +193,7 @@ class FlashInferBackend(BaseAttnBackend):
         padded_size = len(reqs)
         seqlens_q = [req.extend_len for req in reqs]
         seqlens_k = [req.device_len for req in reqs]
-        cached_lens = [req.cached_len for req in reqs]
+        cached_lens = [req.physical_cached_len for req in reqs]
         max_seqlen_q = max(seqlens_q)
         CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 

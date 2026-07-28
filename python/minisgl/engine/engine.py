@@ -7,6 +7,7 @@ import torch
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from minisgl.eviction.query_ring import QueryRingBufferPool
 from minisgl.kvcache import create_kvcache_pool
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
@@ -24,6 +25,9 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    forward_start_event: torch.cuda.Event
+    logits_ready_event: torch.cuda.Event
+    used_cuda_graph: bool
 
 
 class Engine:
@@ -61,6 +65,16 @@ class Engine:
             device=self.device,
             dtype=self.dtype,
         )
+        self.ctx.query_ring = self.query_ring = QueryRingBufferPool(
+            max_table_slots=config.max_running_req + 1,
+            num_layers=config.model_config.num_layers,
+            capacity=config.query_ring_capacity,
+            num_stages=config.query_ring_num_stages,
+            num_q_heads=div_even(config.model_config.num_qo_heads, config.tp_info.size),
+            head_dim=config.model_config.head_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
 
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
@@ -89,11 +103,10 @@ class Engine:
         self.dummy_req = Req(
             input_ids=torch.tensor([0], dtype=torch.int32, device="cpu"),
             table_idx=config.max_running_req,
-            cached_len=0,
+            physical_cached_len=0,
             output_len=1,
             uid=-1,
             sampling_params=None,  # type: ignore
-            cache_handle=None,  # type: ignore
         )
         self.page_table[self.dummy_req.table_idx].fill_(num_tokens)  # point to dummy page
         self.graph_runner = GraphRunner(
@@ -190,20 +203,35 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        forward_start_event = torch.cuda.Event(enable_timing=True)
+        logits_ready_event = torch.cuda.Event(enable_timing=True)
+        copy_done_event = torch.cuda.Event(enable_timing=True)
+        forward_start_event.record(self.stream)
+        used_cuda_graph = self.graph_runner.can_use_cuda_graph(batch)
         with self.ctx.forward_batch(batch):
-            if self.graph_runner.can_use_cuda_graph(batch):
+            if used_cuda_graph:
                 logits = self.graph_runner.replay(batch)
             else:
                 logits = self.model.forward()
+        logits_ready_event.record(self.stream)
 
         for req in batch.reqs:
-            req.complete_one()
+            if req.prefill_only:
+                req.complete_prefill_chunk()
+            else:
+                req.complete_one()
 
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(
+            next_tokens_gpu,
+            next_tokens_cpu,
+            copy_done_event,
+            forward_start_event,
+            logits_ready_event,
+            used_cuda_graph,
+        )
 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()

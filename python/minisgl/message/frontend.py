@@ -27,3 +27,5 @@ class UserReply(BaseFrontendMsg):
     uid: int
     incremental_output: str
     finished: bool
+    error: str | None = None
+    status_code: int | None = None

@@ -9,6 +9,7 @@ from minisgl.distributed import DistributedInfo
 from minisgl.message import (
     BaseBackendMsg,
     DetokenizeMsg,
+    TokenizerErrorMsg,
     UserMsg,
 )
 from minisgl.scheduler import Scheduler, SchedulerConfig
@@ -23,6 +24,7 @@ class RequestStatus:
     uid: int
     input_ids: List[int]
     output_ids: List[int]
+    error: str | None = None
 
 
 class LLM(Scheduler):
@@ -56,7 +58,15 @@ class LLM(Scheduler):
             input_ids = self._tokenize_one(tokens_or_prompt)
             sum_input_len += len(input_ids)
             uid, added = self.counter + added, added + 1
-            results.append(UserMsg(uid=uid, input_ids=input_ids, sampling_params=sampling_params))
+            results.append(
+                UserMsg(
+                    uid=uid,
+                    input_ids=input_ids,
+                    sampling_params=sampling_params,
+                    session_id=f"offline-{uid}",
+                    rendered_text=tokens_or_prompt if isinstance(tokens_or_prompt, str) else None,
+                )
+            )
             self.status_map[uid] = RequestStatus(
                 uid=uid,
                 input_ids=(
@@ -68,16 +78,25 @@ class LLM(Scheduler):
         self.pending_requests = self.pending_requests[added:]
         return results
 
-    def offline_send_result(self, reply: List[DetokenizeMsg]) -> None:
+    def offline_send_result(self, reply: List[DetokenizeMsg | TokenizerErrorMsg]) -> None:
         for msg in reply:
             status = self.status_map[msg.uid]
+            if isinstance(msg, TokenizerErrorMsg):
+                status.error = msg.error
+                continue
             if not (msg.finished and msg.next_token == self.eos_token_id):
                 status.output_ids.append(msg.next_token)
+
+    def close_sessions(self) -> None:
+        for req in self.session_manager.close_all_parked():
+            self.cache_manager.free_req_pages(req)
+            self.table_manager.free(req.table_idx)
 
     def generate(
         self,
         prompts: List[str] | List[List[int]],
         sampling_params: List[SamplingParams] | SamplingParams,
+        close: bool = True,
     ) -> List[Dict[str, str | List[int]]]:
         self.pending_requests = []
         self.status_map = {}
@@ -90,9 +109,14 @@ class LLM(Scheduler):
             self.run_forever()
         except RequestAllFinished:
             pass
+        if close:
+            self.close_sessions()
         results: List[Dict[str, str | List[int]]] = []
         for i in range(len(prompts)):
             status = self.status_map[i]
             output_text = self.tokenizer.decode(status.output_ids)
-            results.append({"text": output_text, "token_ids": status.output_ids})
+            result = {"text": output_text, "token_ids": status.output_ids}
+            if status.error is not None:
+                result["error"] = status.error
+            results.append(result)
         return results
