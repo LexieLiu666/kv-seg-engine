@@ -259,6 +259,7 @@ def select_page_aligned_keep_1d(
     sem_unit_ids: torch.Tensor | None,
     page_mode: str = "span",
     span_cap_ratio: int = 4,
+    protect_system: bool = False,
 ) -> torch.Tensor:
     """Select whole ``page_size``-aligned physical pages (plus mandatory partial tail page).
 
@@ -318,7 +319,56 @@ def select_page_aligned_keep_1d(
     if keep_cand_pages == 0:
         return _materialize_pages([])
 
+    protect_sys = protect_system or (os.environ.get("MINISGL_PAGE16_PROTECT_SYS", "0") == "1")
+    min_hist_pages = max(0, int(os.environ.get("MINISGL_PAGE16_MIN_HIST_PAGES", "16") or 16))
+
     if page_mode != "span" or sem_unit_ids is None or sem_unit_ids.numel() < cand_end_pg * P:
+        if protect_sys and sem_unit_ids is not None and sem_unit_ids.numel() >= cand_end_pg * P:
+            # Fair flat control with identical system (<tools>) prefix protection:
+            # protect system pages first (up to keep_cand_pages - min_hist_pages), then
+            # rank all non-system history pages flatly by page score.
+            pg_scores_np = cand_page_scores.detach().float().cpu().numpy()
+            uids_np = (
+                sem_unit_ids[cand_start_pg * P : cand_end_pg * P]
+                .detach()
+                .cpu()
+                .numpy()
+                .reshape(num_cand_pages, P)
+            )
+            sys_mask = (uids_np == -1).sum(axis=1) >= (P // 2)
+            sys_rel = np.flatnonzero(sys_mask)
+            hist_rel = np.flatnonzero(~sys_mask)
+            keep_pg_mask = np.zeros(num_cand_pages, dtype=np.bool_)
+            rem_keep = keep_cand_pages
+            sys_cap = min(int(sys_rel.size), max(1, keep_cand_pages - min_hist_pages))
+            if sys_cap > 0 and rem_keep > 0:
+                alloc_sys = min(sys_cap, rem_keep)
+                if alloc_sys >= sys_rel.size:
+                    keep_pg_mask[sys_rel] = True
+                else:
+                    s_vals = pg_scores_np[sys_rel]
+                    top_s = np.argpartition(s_vals, s_vals.size - alloc_sys)[s_vals.size - alloc_sys :]
+                    keep_pg_mask[sys_rel[top_s]] = True
+                rem_keep -= alloc_sys
+            if rem_keep > 0 and hist_rel.size > 0:
+                if rem_keep >= hist_rel.size:
+                    keep_pg_mask[hist_rel] = True
+                    rem_keep -= int(hist_rel.size)
+                else:
+                    h_vals = pg_scores_np[hist_rel]
+                    top_h = np.argpartition(h_vals, h_vals.size - rem_keep)[h_vals.size - rem_keep :]
+                    keep_pg_mask[hist_rel[top_h]] = True
+                    rem_keep = 0
+            if rem_keep > 0:
+                leftover = np.flatnonzero(~keep_pg_mask)
+                if leftover.size > 0:
+                    if rem_keep >= leftover.size:
+                        keep_pg_mask[leftover] = True
+                    else:
+                        l_vals = pg_scores_np[leftover]
+                        top_l = np.argpartition(l_vals, l_vals.size - rem_keep)[l_vals.size - rem_keep :]
+                        keep_pg_mask[leftover[top_l]] = True
+            return _materialize_pages(np.flatnonzero(keep_pg_mask))
         top_rel = torch.topk(cand_page_scores, k=keep_cand_pages, largest=True, sorted=False).indices
         return _materialize_pages(top_rel)
 
@@ -367,31 +417,38 @@ def select_page_aligned_keep_1d(
     span_cap_pages = max(4, keep_cand_pages // max(1, eff_cap_ratio))
     hdr_pages = max(0, int(os.environ.get("MINISGL_PAGE16_HDR_PAGES", "0") or 0))
 
-    # Build ranked span entries: (span_score, uid_int, pg_rel_array)
-    span_entries: list[tuple[float, int, np.ndarray]] = []
+    # Build ranked span entries: (priority_tier, span_score, uid_int, pg_rel_array)
+    span_entries: list[tuple[int, float, int, np.ndarray]] = []
     for uid_int, rel_list in groups.items():
         grp_np = np.asarray(rel_list, dtype=np.int64)
         vals = pg_scores_np[grp_np]
         m = int(vals.size)
-        unit_cap = m if uid_int == -1 else span_cap_pages
+        if uid_int == -1:
+            unit_cap = min(m, max(1, keep_cand_pages - min_hist_pages)) if protect_sys else m
+        else:
+            unit_cap = span_cap_pages
         eff_m = min(m, unit_cap)
         k = max(1, (eff_m + 4) // 5)  # ceil(0.20 * min(m, unit_cap))
         if k >= m:
             sc = float(vals.mean())
         else:
             sc = float(np.partition(vals, m - k)[m - k :].mean())
-        span_entries.append((sc, uid_int, grp_np))
+        prio = 1 if (protect_sys and uid_int == -1) else 0
+        span_entries.append((prio, sc, uid_int, grp_np))
 
-    span_entries.sort(key=lambda item: item[0], reverse=True)
+    span_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
     keep_pg_mask = np.zeros(num_cand_pages, dtype=np.bool_)
     rem_keep = keep_cand_pages
     leftover_pools: list[np.ndarray] = []
 
-    for _sc, uid_int, grp_np in span_entries:
+    for _prio, _sc, uid_int, grp_np in span_entries:
         if rem_keep <= 0:
             break
         m = int(grp_np.size)
-        unit_cap = m if uid_int == -1 else span_cap_pages
+        if uid_int == -1:
+            unit_cap = min(m, max(1, keep_cand_pages - min_hist_pages)) if protect_sys else m
+        else:
+            unit_cap = span_cap_pages
         alloc = min(m, unit_cap, rem_keep)
         if alloc >= m:
             keep_pg_mask[grp_np] = True
@@ -1047,6 +1104,7 @@ class NativeSemSegEvictionPlan:
     page_mode: str = "none"
     page_agg: str = "top4_mean"
     span_cap_ratio: int = 4
+    protect_system: bool = False
     requires_page_size_one: bool = True
     requires_logical_positions: bool = False
     requires_kv_view: bool = True
@@ -1122,6 +1180,7 @@ class NativeSemSegEvictionPlan:
                     sem_unit_ids=sem_unit_ids,
                     page_mode=self.page_mode,
                     span_cap_ratio=self.span_cap_ratio,
+                    protect_system=self.protect_system,
                 )
             cand = torch.arange(cand_start_pg * P, cand_end_pg * P, dtype=torch.long, device=device)
             acc_scores: torch.Tensor | None = None
@@ -1141,6 +1200,14 @@ class NativeSemSegEvictionPlan:
             if acc_scores is None or valid_layers == 0:
                 return torch.arange(L, dtype=torch.long, device=device)
             cand_tok_scores = acc_scores / valid_layers
+            eff_pool_k = int(os.environ.get("MINISGL_PAGE16_POOL_K", str(self.pool_kernel)) or 1)
+            if eff_pool_k > 1 and cand_tok_scores.numel() > 0:
+                cand_tok_scores = torch.nn.functional.max_pool1d(
+                    cand_tok_scores.float().view(1, 1, -1),
+                    kernel_size=eff_pool_k,
+                    stride=1,
+                    padding=eff_pool_k // 2,
+                ).view(-1)
             cand_page_scores = _aggregate_page_scores(
                 cand_tok_scores.view(num_cand_pages, P), page_agg=self.page_agg
             )
@@ -1155,6 +1222,7 @@ class NativeSemSegEvictionPlan:
                 sem_unit_ids=sem_unit_ids,
                 page_mode=self.page_mode,
                 span_cap_ratio=self.span_cap_ratio,
+                protect_system=self.protect_system,
             )
 
         mandatory = _mandatory_indices(L, self.sink_tokens, self.recent_tokens, pin_prefix, device)

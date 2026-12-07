@@ -65,16 +65,21 @@ def create_eviction_plan(name: str) -> EvictionPlan:
     if method in {
         "page16_span_stageq",
         "page16_span_stageq_max",
+        "page16_span_sys_stageq",
+        "page16_span_sys_stageq_max",
         "page16_flat_stageq",
         "page16_flat_stageq_max",
+        "page16_flat_sys_stageq",
+        "page16_flat_sys_obs",
         "page16_flat_obs",
     }:
         # Gate 1A / 1B Whole-Page (16-token aligned) Zero-Copy Plans:
-        # - page16_span_stageq: Two-level Span-to-Page (StageQ-max + Turn span page cap +
+        # - page16_span[_sys]_stageq: Two-level Span-to-Page (StageQ-max + Turn span page cap +
         #   intra-span 16-token page top4_mean; zero 47D MLP, zero tau=1024, zero pool7).
-        # - page16_flat_stageq: Flat global 16-token page ranking with StageQ-max.
-        # - page16_flat_obs: Flat global 16-token page ranking with plain obs8 (no StageQ-max).
+        # - page16_flat[_sys]_stageq: Flat global 16-token page ranking with StageQ-max.
+        # - page16_flat[_sys]_obs: Flat global 16-token page ranking with plain obs8 (no StageQ-max).
         is_span = method.startswith("page16_span_")
+        protect_sys = "_sys_" in method
         use_stageq = "stageq" in method
         page_agg = "max" if method.endswith("_max") else "top4_mean"
         kwargs = dict(
@@ -87,11 +92,12 @@ def create_eviction_plan(name: str) -> EvictionPlan:
             bimodal_container_tau=0,
             pool_kernel=1,
             history_grouping="turn" if is_span else "token",
-            requires_semantic_segments=is_span,
+            requires_semantic_segments=(is_span or protect_sys),
             page_block_size=16,
             page_mode="span" if is_span else "flat",
             page_agg=page_agg,
             span_cap_ratio=4,
+            protect_system=protect_sys,
         )
         if budget is not None:
             kwargs["budget"] = budget
