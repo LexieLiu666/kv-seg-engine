@@ -31,8 +31,10 @@ def create_eviction_plan(name: str) -> EvictionPlan:
     method, _, budget_str = normalized.partition("-")
     budget = int(budget_str) if budget_str else None
 
-    if method in {"agentkv", "stageq"}:
+    if method in {"agentkv", "stageq", "agentkv_sys"}:
         # AgentKV "Stage-Q q32 local strong": q32 / stages4 / obs8 / pool1 / sink16 / gqamean.
+        # agentkv_sys adds identical system (<tools>) prefix protection for symmetric ablation.
+        is_sys = method == "agentkv_sys"
         kwargs = dict(
             anchor_budget=32,
             num_stages=4,
@@ -40,6 +42,8 @@ def create_eviction_plan(name: str) -> EvictionPlan:
             pooling_kernel_size=1,
             sink_tokens=16,
             query_group_pooling="mean",
+            protect_system=is_sys,
+            requires_semantic_segments=is_sys,
         )
         if budget is not None:
             kwargs["budget"] = budget

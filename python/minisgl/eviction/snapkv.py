@@ -28,10 +28,16 @@ class SnapKVEvictionPlan:
     phase_protect_num_phases: int = 4
     summary_probe_tokens: int = 0
     summary_probe_mode: str = "append"
+    protect_system: bool = False
+    requires_semantic_segments: bool = False
     requires_page_size_one: bool = True
     requires_logical_positions: bool = False
     requires_kv_view: bool = True
     requires_query_observation: bool = True
+
+    @property
+    def requires_hidden_states(self) -> bool:
+        return False
 
     @property
     def requires_kv_phase_ids(self) -> bool:
@@ -168,6 +174,17 @@ class SnapKVEvictionPlan:
         phase_protected = self._phase_protect_indices(view)
         if phase_protected.numel() > 0:
             pieces.append(phase_protected)
+        if self.protect_system and view.sem_unit_ids is not None:
+            L = view.physical_cached_len
+            sys_idx = torch.nonzero(
+                view.sem_unit_ids[:L] == -1, as_tuple=False
+            ).flatten()
+            if sys_idx.numel() > 0:
+                max_sys = max(0, self.budget - sink_len - recent_len - 256)
+                if sys_idx.numel() > max_sys:
+                    sys_idx = sys_idx[:max_sys]
+                if sys_idx.numel() > 0:
+                    pieces.append(sys_idx.to(device=view.device, dtype=torch.long))
         keep = torch.cat(pieces)
         return torch.unique(keep, sorted=True)
 
@@ -178,7 +195,7 @@ class SnapKVEvictionPlan:
     ) -> torch.Tensor:
         candidate_start = min(self.sink_tokens, view.physical_cached_len)
         candidate_end = max(candidate_start, view.physical_cached_len - self._recent_keep_tokens())
-        if self.phase_protect_size <= 0:
+        if self.phase_protect_size <= 0 and not self.protect_system:
             return torch.arange(
                 candidate_start,
                 candidate_end,

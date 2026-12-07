@@ -501,6 +501,11 @@ class EvictionManager:
             q_observation=q_observation,
             q_observation_positions=q_observation_positions,
             q_observation_by_stage=q_observation_by_stage,
+            sem_unit_ids=(
+                getattr(req, "sem_unit_ids", None)
+                if getattr(self.plan, "requires_semantic_segments", False)
+                else None
+            ),
             profile=selection_profile,
         )
 
