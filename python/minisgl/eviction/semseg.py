@@ -39,11 +39,18 @@ from minisgl.eviction.base import (
 )
 
 # Import frozen 47D NativeHiddenSegmenter from parent research workspace
-_KV_SEG_ROOT = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp")
+_KV_SEG_ROOT = Path(
+    os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parents[6]))
+)
 if str(_KV_SEG_ROOT) not in sys.path:
     sys.path.insert(0, str(_KV_SEG_ROOT))
 
-DEFAULT_47D_CKPT = _KV_SEG_ROOT / "runs/step2_native_mlp/invariant_mlp_v3_47d_qwen3_8b.pt"
+DEFAULT_47D_CKPT = Path(
+    os.environ.get(
+        "SEMSEG_47D_CKPT",
+        str(_KV_SEG_ROOT / "runs/step2_native_mlp/invariant_mlp_v3_47d_qwen3_8b.pt"),
+    )
+)
 
 # Qwen3 chat template special token IDs for message boundary parsing
 QWEN3_IM_START_ID = 151644
