@@ -1032,7 +1032,7 @@ class Scheduler(SchedulerIOMixin):
         compact_budget = int(getattr(self.eviction_manager.plan, "budget", 0) or 0)
         if not self.compact_aware_kv_reserve:
             return compact_budget
-        if getattr(self.cache_manager, "page_size", 1) == 1:
+        if self.eviction_manager._uses_zero_kv_copy() or getattr(self.cache_manager, "page_size", 1) == 1:
             return 0
         return compact_budget
 

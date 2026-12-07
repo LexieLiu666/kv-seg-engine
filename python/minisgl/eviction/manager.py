@@ -52,8 +52,13 @@ class EvictionManager:
         self.device = device
         self.disabled = config.eviction_plan.strip().lower() in {"none", "off"}
         self.plan = create_eviction_plan(config.eviction_plan)
-        if self.plan.requires_page_size_one and config.page_size != 1:
-            raise ValueError(f"Eviction plan {self.plan.name!r} requires page_size == 1")
+        plan_page_blk = int(getattr(self.plan, "page_block_size", 1) or 1)
+        if config.page_size != 1:
+            if self.plan.requires_page_size_one and plan_page_blk != config.page_size:
+                raise ValueError(
+                    f"Eviction plan {self.plan.name!r} requires page_size == 1 "
+                    f"(or matching page_block_size={plan_page_blk}), got page_size={config.page_size}"
+                )
         self.compact_interval = getattr(config, "compact_interval", 128)
         self.compact_after_prefill = getattr(config, "compact_after_prefill", False)
         self.compact_before_park = getattr(config, "compact_before_park", False)
@@ -192,10 +197,12 @@ class EvictionManager:
         return None
 
     def _uses_zero_kv_copy(self) -> bool:
+        ps = getattr(self.cache_manager, "page_size", 1)
+        plan_page_blk = int(getattr(self.plan, "page_block_size", 1) or 1)
         return (
             os.environ.get("MINISGL_ZERO_KV_COPY", "1") != "0"
             and bool(getattr(self.plan, "shared_index_across_layers_heads", False))
-            and getattr(self.cache_manager, "page_size", 1) == 1
+            and (ps == 1 or plan_page_blk == ps)
         )
 
     def _can_compact_in_place(self, req: Req, compact_len: int) -> bool:
@@ -556,8 +563,39 @@ class EvictionManager:
             and compact_len > available_pages_before
             and self._can_compact_in_place(req, compact_len)
         )
+        ps = int(getattr(self.cache_manager, "page_size", 1) or 1)
         dropped_zero_copy_slots: torch.Tensor | None = None
-        if use_zero_kv_copy:
+        if use_zero_kv_copy and ps > 1:
+            old_num_pages = (old_physical_cached_len + ps - 1) // ps
+            old_aligned_len = old_num_pages * ps
+            old_slots_aligned = self.engine.page_table[req.table_idx, :old_aligned_len].clone()
+            rep_keep_dev = keep_by_layer[0][0].to(device=old_slots_aligned.device, dtype=torch.long)
+            new_num_pages = (compact_len + ps - 1) // ps
+            kept_page_starts = rep_keep_dev[::ps]
+            if kept_page_starts.numel() != new_num_pages or not bool(
+                torch.all(kept_page_starts % ps == 0).item()
+            ):
+                raise RuntimeError(
+                    f"Whole-page zero-copy compaction requires page_size={ps} aligned indices "
+                    f"(compact_len={compact_len}, kept_starts={kept_page_starts.numel()}, "
+                    f"expected_pages={new_num_pages})"
+                )
+            kept_page_ids = torch.div(kept_page_starts, ps, rounding_mode="floor")
+            old_page_bases = old_slots_aligned[::ps]
+            kept_page_bases = old_page_bases[kept_page_ids]
+            keep_pg_mask = torch.zeros(
+                old_num_pages, dtype=torch.bool, device=old_slots_aligned.device
+            )
+            keep_pg_mask[kept_page_ids] = True
+            dropped_page_bases = old_page_bases[~keep_pg_mask]
+            offsets = torch.arange(ps, device=old_slots_aligned.device, dtype=old_slots_aligned.dtype)
+            new_slots = (kept_page_bases.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            dropped_zero_copy_slots = (
+                (dropped_page_bases.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+                if dropped_page_bases.numel() > 0
+                else None
+            )
+        elif use_zero_kv_copy:
             rep_keep_dev = keep_by_layer[0][0].to(device=old_slots.device, dtype=torch.long)
             new_slots = old_slots[rep_keep_dev]
             keep_mask = torch.zeros(old_physical_cached_len, dtype=torch.bool, device=old_slots.device)
@@ -638,15 +676,17 @@ class EvictionManager:
             and _keep_indices_are_sorted(keep_by_layer)
         )
         if use_zero_kv_copy:
-            compact_backend = "zero_kv_copy_page_table"
+            compact_backend = (
+                f"zero_kv_copy_page_table_p{ps}" if ps > 1 else "zero_kv_copy_page_table"
+            )
         elif in_place_triton:
             compact_backend = "triton_in_place_sorted"
         elif in_place_compact:
             compact_backend = "torch_in_place"
         else:
             compact_backend = "triton_all_layers" if self.engine.page_table.is_cuda else "torch"
-        if compact_backend == "zero_kv_copy_page_table":
-            pass  # Zero KV-tensor copy: existing physical slots remain intact; only page_table updates!
+        if compact_backend.startswith("zero_kv_copy_page_table"):
+            pass  # Zero KV-tensor copy: existing physical slots/pages remain intact; only page_table updates!
         elif compact_backend == "triton_all_layers":
             compact_all_layers_kv_heads_triton(
                 kv_cache=self.engine.kv_cache,
@@ -683,7 +723,7 @@ class EvictionManager:
             torch.cuda.current_stream(self.device).synchronize()
             if gpu_start is not None and gpu_end is not None:
                 compact_gpu_ms = gpu_start.elapsed_time(gpu_end)
-        self.engine.page_table[req.table_idx, :compact_len].copy_(new_slots)
+        self.engine.page_table[req.table_idx, : len(new_slots)].copy_(new_slots)
         if compact_len > 0:
             self.token_pool[req.table_idx, :compact_len].copy_(
                 retained_ids, non_blocking=False

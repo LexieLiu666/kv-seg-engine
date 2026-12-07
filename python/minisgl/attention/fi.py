@@ -54,7 +54,7 @@ class FIMetadata(BaseAttnMetadata):
     num_qo_heads:       int
     num_kv_heads:       int
     head_dim:           int
-    page_size:          Literal[1] # currently only support page_size=1
+    page_size:          int
     pos_encoding_mode:  str
     seq_lens_cpu:       torch.Tensor  # on cpu
     dtype:              torch.dtype
@@ -63,7 +63,7 @@ class FIMetadata(BaseAttnMetadata):
     # fmt: on
 
     def __post_init__(self) -> None:
-        assert self.page_size == 1, "Currently only page_size=1 is supported."
+        assert self.page_size >= 1, f"Invalid page_size={self.page_size}"
         assert (
             self.cu_seqlens_k_cpu.is_cpu
             and self.cu_seqlens_q_cpu.is_cpu
@@ -84,8 +84,10 @@ class FlashInferBackend(BaseAttnBackend):
             BatchPrefillWithPagedKVCacheWrapper,
         )
 
+        ctx = get_global_ctx()
         self.config = config
-        self.kvcache = get_global_ctx().kv_cache
+        self.kvcache = ctx.kv_cache
+        self.page_size = ctx.page_size
         self.device = self.kvcache.device
         self.float_workspace_buffer = torch.empty(
             256 * 1024 * 1024, dtype=torch.uint8, device=self.device
@@ -184,7 +186,8 @@ class FlashInferBackend(BaseAttnBackend):
         self._initialize_metadata_once(metadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         kv_cache = (self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id))
-        kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
+        if self.page_size == 1:
+            kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)
 
     def prepare_metadata(self, batch: Batch) -> None:
@@ -198,26 +201,48 @@ class FlashInferBackend(BaseAttnBackend):
         CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 
         device = self.device
+        P = self.page_size
         seq_len_cpu = torch.tensor(seqlens_k, **CPU_KWARGS)
-        cu_seqlens_k_cpu = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0)
-        if max_seqlen_q == 1:  # decode with all extend_len = 1
-            cu_seqlens_q_cpu = torch.arange(0, padded_size + 1, **CPU_KWARGS)
-        elif all(l == 0 for l in cached_lens):  # prefill with no cache hit
-            cu_seqlens_q_cpu = cu_seqlens_k_cpu
-        else:  # normal extend prefill, with partial cache hit
-            cu_seqlens_q_cpu = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
-
         page_table = get_global_ctx().page_table
+
+        if P == 1:
+            cu_seqlens_k_cpu = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0)
+            if max_seqlen_q == 1:  # decode with all extend_len = 1
+                cu_seqlens_q_cpu = torch.arange(0, padded_size + 1, **CPU_KWARGS)
+            elif all(l == 0 for l in cached_lens):  # prefill with no cache hit
+                cu_seqlens_q_cpu = cu_seqlens_k_cpu
+            else:  # normal extend prefill, with partial cache hit
+                cu_seqlens_q_cpu = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
+            indices = torch.cat([page_table[req.table_idx, : req.device_len] for req in reqs])
+            last_page_len_cpu = self._get_ones_cpu(padded_size)
+        else:
+            num_pages_k = [(l + P - 1) // P for l in seqlens_k]
+            last_page_lens = [((l - 1) % P) + 1 if l > 0 else 0 for l in seqlens_k]
+            cu_seqlens_k_cpu = torch.tensor([0] + num_pages_k, **CPU_KWARGS).cumsum_(dim=0)
+            if max_seqlen_q == 1:
+                cu_seqlens_q_cpu = torch.arange(0, padded_size + 1, **CPU_KWARGS)
+            else:
+                cu_seqlens_q_cpu = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
+            indices = torch.cat(
+                [
+                    torch.div(
+                        page_table[req.table_idx, : n_pg * P : P], P, rounding_mode="floor"
+                    ).to(dtype=torch.int32)
+                    for req, n_pg in zip(reqs, num_pages_k)
+                ]
+            )
+            last_page_len_cpu = torch.tensor(last_page_lens, **CPU_KWARGS)
+
         batch.attn_metadata = FIMetadata(
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             cu_seqlens_k_cpu=cu_seqlens_k_cpu,
             cu_seqlens_q_gpu=cu_seqlens_q_cpu.to(device, non_blocking=True),
-            indices=torch.cat([page_table[req.table_idx, : req.device_len] for req in reqs]),
-            last_page_len_cpu=self._get_ones_cpu(padded_size),
+            indices=indices,
+            last_page_len_cpu=last_page_len_cpu,
             num_qo_heads=self.qo_head_local,
             num_kv_heads=self.kv_head_local,
             head_dim=self.config.head_dim,
-            page_size=1,
+            page_size=P,
             pos_encoding_mode="NONE",
             seq_lens_cpu=seq_len_cpu,
             dtype=self.kvcache.dtype,
@@ -227,7 +252,8 @@ class FlashInferBackend(BaseAttnBackend):
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         assert self.capture is None, "Capture already initialized."
         max_bs = max(bs_list)
-        capture = FICaptureData.create(max_bs, max_seq_len, self.kvcache.device)
+        max_pages = (max_seq_len + self.page_size - 1) // self.page_size
+        capture = FICaptureData.create(max_bs, max_pages, self.kvcache.device)
         capture.page_table = capture.page_table.view(-1)  # use 1D as ragged indices
         self.max_graph_bs = max_bs
         self.capture = capture
