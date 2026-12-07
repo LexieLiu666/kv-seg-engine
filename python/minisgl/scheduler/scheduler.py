@@ -83,6 +83,7 @@ class Scheduler(SchedulerIOMixin):
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.token_pool = self.table_manager.token_pool
+        self.logical_max_seq_len = config.max_seq_len
         self.prefill_budget = config.max_extend_tokens
         self.prefill_chunk_size = config.prefill_chunk_size
         self.compact_aware_kv_reserve = config.compact_aware_kv_reserve
@@ -451,7 +452,7 @@ class Scheduler(SchedulerIOMixin):
             raise KeyboardInterrupt
         elif isinstance(msg, UserMsg):
             logger.debug_rank0("Received user msg: %s", msg)
-            input_len, max_seq_len = len(msg.input_ids), self.engine.max_seq_len
+            input_len, max_seq_len = len(msg.input_ids), self.logical_max_seq_len
             max_output_len = max_seq_len - input_len
             if max_output_len <= 0:
                 error = (
@@ -484,9 +485,28 @@ class Scheduler(SchedulerIOMixin):
                     logger.warning_rank0(
                         f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                     )
+                phys_max_seq_len = self.engine.max_seq_len
+                phys_headroom = phys_max_seq_len - pending_req.input_len
+                if phys_headroom <= 0:
+                    error = (
+                        f"Physical input sequence length {pending_req.input_len} exceeds "
+                        f"physical KV cache capacity {phys_max_seq_len}."
+                    )
+                    raise SessionError(error)
+                if not (
+                    self._uses_compact_aware_kv_reserve()
+                    and self.eviction_manager.compact_after_prefill
+                ):
+                    if msg.sampling_params.max_tokens > phys_headroom:
+                        msg.sampling_params.max_tokens = phys_headroom
+                        logger.warning_rank0(
+                            f"Adjust max_tokens to {phys_headroom} (physical capacity) for request {msg.uid}."
+                        )
                 self._validate_pending_session_req(pending_req)
             except SessionError as exc:
                 logger.warning_rank0("Request %s is rejected: %s", msg.uid, exc)
+                if pending_req is not None:
+                    self.session_manager.cancel_prepare(pending_req)
                 self.send_result(
                     [TokenizerErrorMsg(uid=msg.uid, error=str(exc), status_code=400)]
                 )
