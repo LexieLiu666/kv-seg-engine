@@ -16,6 +16,7 @@ class StreamingLLMEvictionPlan:
     requires_kv_view: bool = False
     requires_query_observation: bool = False
     requires_kv_phase_ids: bool = False
+    shared_index_across_layers_heads: bool = True
 
     def select_layer(
         self,

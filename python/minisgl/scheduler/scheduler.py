@@ -242,6 +242,7 @@ class Scheduler(SchedulerIOMixin):
         next_tokens_cpu = forward_output.next_tokens_cpu
         copy_done = forward_output.copy_done_event
         copy_done.synchronize()
+        self._ingest_prefill_semseg_taps(batch, forward_output)
         self._record_forward_profile(batch, forward_output)
         reply: List[BaseTokenizerMsg] = []
         new_finished_reqs: Set[Req] = set()
@@ -326,6 +327,7 @@ class Scheduler(SchedulerIOMixin):
         section_started_s = time.perf_counter()
         copy_done.synchronize()
         add_elapsed("copy_wait_ms", section_started_s)
+        self._ingest_prefill_semseg_taps(batch, forward_output)
         section_started_s = time.perf_counter()
         self._record_forward_profile(batch, forward_output)
         add_elapsed("record_forward_profile_ms", section_started_s)
@@ -510,6 +512,7 @@ class Scheduler(SchedulerIOMixin):
             if req is not None:
                 self.cache_manager.free_req_pages(req)
                 self.table_manager.free(req.table_idx)
+            self.eviction_manager.free_session_reversible_state(msg.session_id)
             self.send_result(
                 [DetokenizeMsg(uid=msg.uid, next_token=self.eos_token_id, finished=True)]
             )
@@ -530,8 +533,74 @@ class Scheduler(SchedulerIOMixin):
 
     def _free_req_resources(self, req: Req) -> None:
         self.engine.query_ring.reset(req.table_idx)
+        if getattr(self.engine, "hidden_tap_enabled", False):
+            self.engine.reset_decode_hidden(req.table_idx)
         self.table_manager.free(req.table_idx)
         self.cache_manager.free_req_pages(req)
+        self.eviction_manager.free_session_reversible_state(req.session_id)
+
+    def _get_or_create_semseg_tracker(self, req: Req):
+        if req.session_id is None:
+            return None
+        state = self.session_manager.sessions.get(req.session_id)
+        if state is None:
+            return None
+        if state.semseg_tracker is None:
+            import os
+            import zlib
+            from minisgl.eviction.semseg import DEFAULT_47D_CKPT, SessionSemSegTracker
+
+            ckpt = os.environ.get("MINISGL_SEMSEG_CKPT") or str(DEFAULT_47D_CKPT)
+            tau = int(getattr(self.eviction_manager.plan, "bimodal_container_tau", 0) or 0)
+            grouping = str(getattr(self.eviction_manager.plan, "history_grouping", "semseg_47d"))
+            # Derive deterministic task-stable seed (ignore trailing millisecond timestamp if present)
+            sid_parts = str(req.session_id).split(":")
+            seed_key = next((p for p in sid_parts if p.startswith("multi_turn_")), str(req.session_id))
+            sess_seed = 42 + (zlib.crc32(seed_key.encode("utf-8")) & 0x7FFFFFFF)
+            state.semseg_tracker = SessionSemSegTracker(
+                ckpt_path=ckpt,
+                bimodal_container_tau=tau,
+                history_grouping=grouping,
+                session_seed=sess_seed,
+                random_cut_prob=float(getattr(self.eviction_manager.plan, "random_cut_prob", 0.25)),
+            )
+        return state.semseg_tracker
+
+    def _ingest_prefill_semseg_taps(self, batch: Batch, forward_output: ForwardOutput) -> None:
+        taps = getattr(forward_output, "prefill_semseg_taps", None)
+        if taps is None:
+            return
+        per_req_meta, stacked_cpu = taps
+        row_offset = 0
+        for req, req_meta in zip(batch.reqs, per_req_meta):
+            n_spans = len(req_meta)
+            if n_spans <= 0:
+                continue
+            span_sums = stacked_cpu[row_offset : row_offset + n_spans]
+            row_offset += n_spans
+            tracker = self._get_or_create_semseg_tracker(req)
+            if tracker is None:
+                continue
+            if req.sem_unit_ids is None:
+                req.sem_unit_ids = torch.full(
+                    (len(req.input_ids),), -2, dtype=torch.int32, device="cpu"
+                )
+            tracker.ingest_prefill_spans(req.sem_unit_ids, req_meta, span_sums)
+
+    def _finalize_decode_semseg(self, req: Req) -> None:
+        if not getattr(self.engine, "hidden_tap_enabled", False):
+            return
+        tracker = self._get_or_create_semseg_tracker(req)
+        if tracker is None:
+            return
+        decode_sum, decode_cnt = self.engine.pop_decode_hidden_sum(req.table_idx)
+        if decode_cnt <= 0 and tracker._pending_cnt <= 0:
+            return
+        if req.sem_unit_ids is None:
+            req.sem_unit_ids = torch.full(
+                (len(req.input_ids),), -2, dtype=torch.int32, device="cpu"
+            )
+        tracker.finalize_decode_message(req.sem_unit_ids, decode_sum, decode_cnt)
 
     def _validate_pending_session_req(self, req) -> None:
         suffix_len = req.input_len - req.physical_cached_len
@@ -548,11 +617,13 @@ class Scheduler(SchedulerIOMixin):
         *,
         finished: bool,
     ) -> TokenizerErrorMsg | None:
-        probe_q_by_layer = None
-        if (
-            self.eviction_manager.should_compact(req, finished=finished)
-            and getattr(self.eviction_manager.plan, "requires_summary_probe", False)
+        should_compact = self.eviction_manager.should_compact(req, finished=finished)
+        if getattr(self.engine, "hidden_tap_enabled", False) and (
+            finished or (should_compact and req.generated_len >= 64)
         ):
+            self._finalize_decode_semseg(req)
+        probe_q_by_layer = None
+        if should_compact and getattr(self.eviction_manager.plan, "requires_summary_probe", False):
             probe_q_by_layer = self._run_summary_probe(req)
         return self.eviction_manager.maybe_compact(
             req,

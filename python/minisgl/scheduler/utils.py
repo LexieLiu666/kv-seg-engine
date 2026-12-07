@@ -22,6 +22,7 @@ class PendingReq:
     phase_ids: torch.Tensor | None = None
     full_phase_ids: torch.Tensor | None = None
     semantic_phase_ids: torch.Tensor | None = None
+    sem_unit_ids: torch.Tensor | None = None
     retained_positions: torch.Tensor | None = None
     retained_positions_by_layer_head: torch.Tensor | None = None
     logical_cached_len: int = 0

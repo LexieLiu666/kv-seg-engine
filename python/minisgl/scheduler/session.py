@@ -30,6 +30,8 @@ class SessionState:
     full_phase_ids: torch.Tensor | None = None
     retained_phase_ids: torch.Tensor | None = None
     retained_semantic_phase_ids: torch.Tensor | None = None
+    retained_sem_unit_ids: torch.Tensor | None = None
+    semseg_tracker: object | None = None
     retained_positions_by_layer_head: torch.Tensor | None = None
     full_text: str | None = None
     pending_close: bool = False
@@ -74,6 +76,7 @@ class SessionManager:
                 retained_token_ids=retained,
                 retained_phase_ids=retained_phase_ids,
                 retained_semantic_phase_ids=retained_semantic_phase_ids,
+                retained_sem_unit_ids=torch.empty(0, dtype=torch.int32, device="cpu"),
                 retained_positions=positions,
                 retained_positions_by_layer_head=None,
                 logical_cached_len=0,
@@ -90,6 +93,7 @@ class SessionManager:
                 phase_ids=full_phase_ids,
                 full_phase_ids=full_phase_ids,
                 semantic_phase_ids=semantic_phase_ids,
+                sem_unit_ids=torch.full((len(msg.input_ids),), -2, dtype=torch.int32, device="cpu"),
                 retained_positions=positions,
                 retained_positions_by_layer_head=None,
                 logical_cached_len=0,
@@ -152,9 +156,14 @@ class SessionManager:
                     else -1
                 ),
             )
-            new_semantic_phase_ids = torch.cat(
-                [new_semantic_phase_ids[: len(old_token_ids)], suffix_semantic_phase_ids]
-            )
+            prefix_sem = new_semantic_phase_ids[: len(old_token_ids)]
+            if len(prefix_sem) < len(old_token_ids):
+                pad_len = len(old_token_ids) - len(prefix_sem)
+                pad_val = int(prefix_sem[-1].item()) if len(prefix_sem) > 0 else -1
+                prefix_sem = torch.cat(
+                    [prefix_sem, torch.full((pad_len,), pad_val, dtype=torch.int32, device="cpu")]
+                )
+            new_semantic_phase_ids = torch.cat([prefix_sem, suffix_semantic_phase_ids])
 
         physical_cached_len = len(state.retained_token_ids)
         if state.logical_cached_len > len(new_token_ids):
@@ -171,6 +180,14 @@ class SessionManager:
         physical_semantic_phase_ids = torch.cat(
             [state.retained_semantic_phase_ids, suffix_semantic_phase_ids]
         )
+        prev_sem_units = (
+            state.retained_sem_unit_ids
+            if state.retained_sem_unit_ids is not None
+            and len(state.retained_sem_unit_ids) == physical_cached_len
+            else torch.full((physical_cached_len,), -2, dtype=torch.int32, device="cpu")
+        )
+        suffix_sem_units = torch.full((len(suffix_token_ids),), -2, dtype=torch.int32, device="cpu")
+        physical_sem_unit_ids = torch.cat([prev_sem_units, suffix_sem_units])
 
         state.status = "RUNNING"
         state.pending_close = False
@@ -186,6 +203,7 @@ class SessionManager:
             phase_ids=physical_phase_ids,
             full_phase_ids=new_phase_ids,
             semantic_phase_ids=physical_semantic_phase_ids,
+            sem_unit_ids=physical_sem_unit_ids,
             retained_positions=state.retained_positions,
             retained_positions_by_layer_head=state.retained_positions_by_layer_head,
             logical_cached_len=state.logical_cached_len,
@@ -246,6 +264,11 @@ class SessionManager:
         state.retained_semantic_phase_ids = req.semantic_phase_ids[
             : req.physical_cached_len
         ].clone()
+        state.retained_sem_unit_ids = (
+            req.sem_unit_ids[: req.physical_cached_len].clone()
+            if req.sem_unit_ids is not None
+            else None
+        )
         state.retained_positions = req.retained_positions.clone()
         state.retained_positions_by_layer_head = (
             req.retained_positions_by_layer_head.clone()

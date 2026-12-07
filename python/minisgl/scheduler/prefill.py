@@ -96,6 +96,11 @@ class PrefillAdder:
                 if pending_req.semantic_phase_ids is not None
                 else None
             ),
+            sem_unit_ids=(
+                pending_req.sem_unit_ids[:current_device_len].clone()
+                if pending_req.sem_unit_ids is not None
+                else None
+            ),
             retained_positions=pending_req.retained_positions,
             retained_positions_by_layer_head=pending_req.retained_positions_by_layer_head,
             logical_cached_len=pending_req.logical_cached_len,
@@ -184,6 +189,9 @@ class PrefillManager:
         pending_req = self.inflight_partials.pop(req.uid)
         pending_req.session_req = req
         pending_req.physical_cached_len = req.physical_cached_len
+        if pending_req.sem_unit_ids is not None and req.sem_unit_ids is not None:
+            k = min(req.physical_cached_len, len(req.sem_unit_ids), len(pending_req.sem_unit_ids))
+            pending_req.sem_unit_ids[:k] = req.sem_unit_ids[:k]
         pending_req.retained_positions = req.retained_positions
         pending_req.retained_positions_by_layer_head = req.retained_positions_by_layer_head
         assert req.logical_cached_len is not None

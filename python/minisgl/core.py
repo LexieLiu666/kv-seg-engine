@@ -60,6 +60,8 @@ class Req:
     # Semantic phases are canonical labels. Stage-Q plans route them to query
     # ring stages, while KV phase logic continues to use phase_ids.
     semantic_phase_ids: torch.Tensor | None = None
+    # Optional semantic segment IDs populated by 47D NativeHiddenSegmenter (CPU int32)
+    sem_unit_ids: torch.Tensor | None = None
     # Logical end position of the cached KV prefix before the current extend.
     # This drives the next RoPE position and may exceed physical_cached_len after compact.
     logical_cached_len: int | None = None
@@ -204,6 +206,13 @@ class Req:
             )
         self.phase_ids = torch.cat([self.phase_ids, next_phase])
         self.semantic_phase_ids = torch.cat([self.semantic_phase_ids, next_semantic_phase])
+        if self.sem_unit_ids is not None:
+            next_sem_unit = (
+                self.sem_unit_ids[-1:].clone()
+                if len(self.sem_unit_ids) > 0
+                else torch.tensor([-2], dtype=torch.int32, device="cpu")
+            )
+            self.sem_unit_ids = torch.cat([self.sem_unit_ids, next_sem_unit])
         if phase_text_tail is not None:
             self.phase_text_tail = phase_text_tail
         if self.full_input_ids is not None:

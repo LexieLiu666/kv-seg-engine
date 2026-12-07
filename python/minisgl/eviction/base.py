@@ -23,6 +23,7 @@ class LayerEvictionView:
     kv_phase_ids: torch.Tensor | None = None
     q_observation: torch.Tensor | None = None
     q_observation_positions: torch.Tensor | None = None
+    q_observation_by_stage: list[torch.Tensor] | None = None
     profile: SelectionProfile | None = None
 
 

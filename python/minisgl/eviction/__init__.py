@@ -3,6 +3,9 @@ from __future__ import annotations
 from .base import EvictionPlan, LayerEvictionView
 from .identity import IdentityEvictionPlan
 from .r1kv import R1KVEvictionPlan
+from .reversible_quant import Reversible3TierPlan
+from .semfold import EpisodeFoldEvictionPlan
+from .semseg import NativeSemSegEvictionPlan, SharedTokenEvictionPlan
 from .snapkv import SnapKVEvictionPlan
 from .stageq import StageQEvictionPlan, StageQSnapKVEvictionPlan
 from .streamingllm import StreamingLLMEvictionPlan
@@ -56,6 +59,203 @@ def create_eviction_plan(name: str) -> EvictionPlan:
         kwargs = {"budget": budget} if budget is not None else {}
         return TriAttentionEvictionPlan(name=normalized, **kwargs)
 
+    if method in {"token", "token_shared"}:
+        kwargs = {"budget": budget} if budget is not None else {}
+        return SharedTokenEvictionPlan(name=normalized, **kwargs)
+
+    if method in {"semseg", "native_mlp"}:
+        kwargs = {"budget": budget} if budget is not None else {}
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {"semseg_bimodal", "semseg-bimodal"}:
+        import os
+
+        tau = int(os.environ.get("MINISGL_CONTAINER_TAU", "1024") or 1024)
+        kwargs = dict(bimodal_container_tau=tau, pool_kernel=7)
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "semseg_bimodal_stageq",
+        "semseg-bimodal-stageq",
+        "token_bimodal_stageq",
+        "turn_bimodal_stageq",
+        "random_bimodal_stageq",
+    }:
+        import os
+
+        tau = int(os.environ.get("MINISGL_CONTAINER_TAU", "1024") or 1024)
+        grouping = "semseg_47d"
+        if method.startswith("token_"):
+            grouping = "token"
+        elif method.startswith("turn_"):
+            grouping = "turn"
+        elif method.startswith("random_"):
+            grouping = "random"
+        kwargs = dict(
+            anchor_budget=32,
+            num_stages=4,
+            stage_fusion="max",
+            observation_window=8,
+            sink_tokens=16,
+            bimodal_container_tau=tau,
+            pool_kernel=7,
+            history_grouping=grouping,
+        )
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "semseg_stageq_qvar",
+        "semseg-stageq-qvar",
+        "token_stageq_qvar",
+        "turn_stageq_qvar",
+        "random_stageq_qvar",
+    }:
+        import os
+
+        tau = int(os.environ.get("MINISGL_CONTAINER_TAU", "1024") or 1024)
+        grouping = "semseg_47d"
+        if method.startswith("token_"):
+            grouping = "token"
+        elif method.startswith("turn_"):
+            grouping = "turn"
+        elif method.startswith("random_"):
+            grouping = "random"
+        kwargs = dict(
+            anchor_budget=32,
+            num_stages=4,
+            stage_fusion="max",
+            observation_window=8,
+            sink_tokens=16,
+            recent_tokens=128,
+            bimodal_container_tau=tau,
+            pool_kernel=7,
+            history_grouping=grouping,
+            query_score_mode="qstd_hmax",
+            layer_range_frac=(0.33, 0.85),
+            score_k=8,
+            ep_cap_ratio=0,
+        )
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "semseg_qvar",
+        "semseg-qvar",
+        "token_qvar",
+        "turn_qvar",
+        "random_qvar",
+    }:
+        import os
+
+        tau = int(os.environ.get("MINISGL_CONTAINER_TAU", "1024") or 1024)
+        grouping = "semseg_47d"
+        if method.startswith("token_"):
+            grouping = "token"
+        elif method.startswith("turn_"):
+            grouping = "turn"
+        elif method.startswith("random_"):
+            grouping = "random"
+        kwargs = dict(
+            observation_window=32,
+            sink_tokens=16,
+            recent_tokens=128,
+            bimodal_container_tau=tau,
+            pool_kernel=7,
+            history_grouping=grouping,
+            query_score_mode="qstd_hmax",
+            layer_range_frac=(0.33, 0.85),
+            score_k=8,
+            ep_cap_ratio=4,
+            ep_header=24,
+        )
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {"semseg_stageq", "semseg-stageq"}:
+        kwargs = dict(anchor_budget=32, num_stages=4, observation_window=8, sink_tokens=16)
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "semfold",
+        "semfold_cent",
+        "semfold-cent",
+        "random_fold",
+        "random-fold",
+        "fixed512_fold",
+        "fixed512-fold",
+    }:
+        norm_m = method.replace("-", "_")
+        if norm_m == "semfold":
+            grouping = "semseg_47d"
+        elif norm_m == "semfold_cent":
+            grouping = "semseg_centered"
+        elif norm_m == "random_fold":
+            grouping = "random"
+        else:
+            grouping = "fixed_512"
+        kwargs = dict(history_grouping=grouping)
+        if budget is not None:
+            kwargs["budget"] = budget
+        return EpisodeFoldEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "semseg_rev3tier",
+        "semseg-rev3tier",
+        "semseg_demoteonly",
+        "semseg-demoteonly",
+        "random_demoteonly",
+        "random-demoteonly",
+        "fixed256_demoteonly",
+        "fixed256-demoteonly",
+        "semseg_2pool",
+        "semseg-2pool",
+        "random_2pool",
+        "random-2pool",
+        "fixed256_2pool",
+        "fixed256-2pool",
+        "fixed256_rev3tier",
+        "fixed256-rev3tier",
+        "random_rev3tier",
+        "random-rev3tier",
+        "kivi4_only",
+        "kivi4-only",
+    }:
+        import os
+
+        tau = int(os.environ.get("MINISGL_CONTAINER_TAU", "1024") or 1024)
+        norm_m = method.replace("-", "_")
+        if norm_m == "semseg_rev3tier":
+            kwargs = dict(history_grouping="semseg_47d", bimodal_container_tau=tau, allow_promote=True, kivi4_only=False, two_pool_bf16_int4=False)
+        elif norm_m == "semseg_demoteonly":
+            kwargs = dict(history_grouping="semseg_47d", bimodal_container_tau=tau, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=False)
+        elif norm_m == "random_demoteonly":
+            kwargs = dict(history_grouping="random", bimodal_container_tau=tau, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=False)
+        elif norm_m == "fixed256_demoteonly":
+            kwargs = dict(history_grouping="fixed_256", bimodal_container_tau=0, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=False)
+        elif norm_m == "semseg_2pool":
+            kwargs = dict(history_grouping="semseg_47d", bimodal_container_tau=tau, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=True)
+        elif norm_m == "random_2pool":
+            kwargs = dict(history_grouping="random", bimodal_container_tau=tau, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=True)
+        elif norm_m == "fixed256_2pool":
+            kwargs = dict(history_grouping="fixed_256", bimodal_container_tau=0, allow_promote=False, kivi4_only=False, two_pool_bf16_int4=True)
+        elif norm_m == "fixed256_rev3tier":
+            kwargs = dict(history_grouping="fixed_256", bimodal_container_tau=0, allow_promote=True, kivi4_only=False, two_pool_bf16_int4=False)
+        elif norm_m == "random_rev3tier":
+            kwargs = dict(history_grouping="random", bimodal_container_tau=tau, allow_promote=True, kivi4_only=False, two_pool_bf16_int4=False)
+        else:  # kivi4_only
+            kwargs = dict(history_grouping="fixed_256", bimodal_container_tau=0, allow_promote=False, kivi4_only=True, two_pool_bf16_int4=False)
+        if budget is not None:
+            kwargs["budget"] = budget
+        return Reversible3TierPlan(name=normalized, **kwargs)
+
     raise ValueError(
         f"Unknown eviction plan: {name!r}. Expected one of "
         "identity / agentkv-<budget> / rkv-<budget> / streamingllm-<budget> / triattn-<budget>."
@@ -66,11 +266,15 @@ from .manager import EvictionManager
 
 
 __all__ = [
+    "EpisodeFoldEvictionPlan",
     "EvictionManager",
     "EvictionPlan",
     "LayerEvictionView",
     "IdentityEvictionPlan",
+    "NativeSemSegEvictionPlan",
     "R1KVEvictionPlan",
+    "Reversible3TierPlan",
+    "SharedTokenEvictionPlan",
     "SnapKVEvictionPlan",
     "StageQEvictionPlan",
     "StageQSnapKVEvictionPlan",

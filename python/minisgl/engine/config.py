@@ -36,9 +36,21 @@ class EngineConfig:
 
     @cached_property
     def model_config(self) -> ModelConfig:
+        from dataclasses import replace
         from minisgl.models import ModelConfig
 
-        return ModelConfig.from_hf(self.hf_config)
+        cfg = ModelConfig.from_hf(self.hf_config)
+        if (
+            self.max_seq_len_override is not None
+            and self.max_seq_len_override > cfg.rotary_config.max_position
+        ):
+            # Extend cos_sin_cache rows to cover max_seq_len_override without altering rows [0..orig-1]
+            # (avoids FlashInfer RoPE OOB reads while preserving bit-exact native positions <= 40960).
+            cfg = replace(
+                cfg,
+                rotary_config=replace(cfg.rotary_config, max_position=self.max_seq_len_override),
+            )
+        return cfg
 
     @property
     def max_seq_len(self) -> int:
