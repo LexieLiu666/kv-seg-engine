@@ -45,6 +45,58 @@ def create_eviction_plan(name: str) -> EvictionPlan:
             kwargs["budget"] = budget
         return StageQSnapKVEvictionPlan(name=normalized, **kwargs)
 
+    if method in {"agentkv_stageqmax", "agentkv-stageqmax", "agentkv_stageqmax_pool7"}:
+        # A3 Symmetric Cross-Ablation: Per-Head AgentKV upgraded with StageQ-max 4-stage max
+        # envelope + recent_tokens=128 (+ optional pool7) to isolate shared-index vs scoring.
+        kwargs = dict(
+            anchor_budget=32,
+            num_stages=4,
+            stage_fusion="max",
+            observation_window=8,
+            recent_tokens=128,
+            pooling_kernel_size=7 if method.endswith("pool7") else 1,
+            sink_tokens=16,
+            query_group_pooling="mean",
+        )
+        if budget is not None:
+            kwargs["budget"] = budget
+        return StageQSnapKVEvictionPlan(name=normalized, **kwargs)
+
+    if method in {
+        "page16_span_stageq",
+        "page16_span_stageq_max",
+        "page16_flat_stageq",
+        "page16_flat_stageq_max",
+        "page16_flat_obs",
+    }:
+        # Gate 1A / 1B Whole-Page (16-token aligned) Zero-Copy Plans:
+        # - page16_span_stageq: Two-level Span-to-Page (StageQ-max + Turn span page cap +
+        #   intra-span 16-token page top4_mean; zero 47D MLP, zero tau=1024, zero pool7).
+        # - page16_flat_stageq: Flat global 16-token page ranking with StageQ-max.
+        # - page16_flat_obs: Flat global 16-token page ranking with plain obs8 (no StageQ-max).
+        is_span = method.startswith("page16_span_")
+        use_stageq = "stageq" in method
+        page_agg = "max" if method.endswith("_max") else "top4_mean"
+        kwargs = dict(
+            anchor_budget=32 if use_stageq else None,
+            num_stages=4 if use_stageq else 1,
+            stage_fusion="max" if use_stageq else "flat",
+            observation_window=8,
+            sink_tokens=16,
+            recent_tokens=128,
+            bimodal_container_tau=0,
+            pool_kernel=1,
+            history_grouping="turn" if is_span else "token",
+            requires_semantic_segments=is_span,
+            page_block_size=16,
+            page_mode="span" if is_span else "flat",
+            page_agg=page_agg,
+            span_cap_ratio=4,
+        )
+        if budget is not None:
+            kwargs["budget"] = budget
+        return NativeSemSegEvictionPlan(name=normalized, **kwargs)
+
     if method in {"rkv", "r1kv"}:
         # Class defaults already encode the faithful R-KV config
         # (obs8 / pool7 / sink0 / gqamax / lambda0.07).

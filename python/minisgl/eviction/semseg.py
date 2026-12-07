@@ -229,6 +229,206 @@ def _aggregate_span_topk20(scores_cand: torch.Tensor, local_pos: torch.Tensor) -
     return float(torch.topk(vals, k=k, largest=True).values.mean().item())
 
 
+def _aggregate_page_scores(
+    page_tok_scores: torch.Tensor,
+    page_agg: str = "top4_mean",
+) -> torch.Tensor:
+    """Aggregate [num_pages, page_size] token scores into [num_pages] page scores."""
+    eff_agg = (os.environ.get("MINISGL_PAGE16_AGG") or page_agg).strip().lower()
+    p_sz = int(page_tok_scores.shape[1])
+    if eff_agg == "max":
+        return page_tok_scores.max(dim=1).values
+    if eff_agg == "mean":
+        return page_tok_scores.mean(dim=1)
+    if eff_agg == "top2_mean":
+        k = min(p_sz, 2)
+        return torch.topk(page_tok_scores, k=k, dim=1, largest=True).values.mean(dim=1)
+    # Default: top4_mean (top-25% within a 16-token page; quantile-aligned & anti-dilution)
+    k = min(p_sz, max(1, p_sz // 4))
+    return torch.topk(page_tok_scores, k=k, dim=1, largest=True).values.mean(dim=1)
+
+
+def select_page_aligned_keep_1d(
+    physical_cached_len: int,
+    budget: int,
+    page_size: int,
+    sink_pages: int,
+    recent_full_pages: int,
+    cand_page_scores: torch.Tensor,
+    cand_tok_scores: torch.Tensor,
+    sem_unit_ids: torch.Tensor | None,
+    page_mode: str = "span",
+    span_cap_ratio: int = 4,
+) -> torch.Tensor:
+    """Select whole ``page_size``-aligned physical pages (plus mandatory partial tail page).
+
+    Guarantees:
+      1. Every retained non-tail token belongs to a COMPLETE ``page_size``-token physical page
+         ``[p * page_size, (p + 1) * page_size)`` (zero intra-page holes).
+      2. If ``physical_cached_len % page_size > 0``, the trailing partial page is always kept
+         intact at the very end so subsequent decode writes fill it seamlessly.
+      3. Total occupied physical pages ``<= budget // page_size`` and retained tokens ``<= budget``.
+    """
+    device = cand_page_scores.device
+    P = int(page_size)
+    L = int(physical_cached_len)
+    budget_pages = max(1, int(budget) // P)
+    num_full = L // P
+    tail_len = L % P
+    total_pages = num_full + (1 if tail_len > 0 else 0)
+    if L <= budget or total_pages <= budget_pages:
+        return torch.arange(L, dtype=torch.long, device=device)
+
+    cand_start_pg = min(sink_pages, num_full)
+    cand_end_pg = max(cand_start_pg, num_full - recent_full_pages)
+    num_cand_pages = cand_end_pg - cand_start_pg
+    mandatory_pages = cand_start_pg + (num_full - cand_end_pg) + (1 if tail_len > 0 else 0)
+    keep_cand_pages = max(0, budget_pages - mandatory_pages)
+
+    if num_cand_pages <= 0 or keep_cand_pages >= num_cand_pages:
+        return torch.arange(L, dtype=torch.long, device=device)
+
+    def _materialize_pages(chosen_cand_rel: list[int] | np.ndarray | torch.Tensor) -> torch.Tensor:
+        if isinstance(chosen_cand_rel, torch.Tensor):
+            rel_t = chosen_cand_rel.to(device=device, dtype=torch.long)
+        else:
+            rel_t = torch.as_tensor(chosen_cand_rel, dtype=torch.long, device=device)
+        full_pg_parts: list[torch.Tensor] = []
+        if cand_start_pg > 0:
+            full_pg_parts.append(torch.arange(0, cand_start_pg, dtype=torch.long, device=device))
+        if rel_t.numel() > 0:
+            full_pg_parts.append(torch.sort(rel_t).values + cand_start_pg)
+        if cand_end_pg < num_full:
+            full_pg_parts.append(torch.arange(cand_end_pg, num_full, dtype=torch.long, device=device))
+        kept_full_pgs = (
+            torch.cat(full_pg_parts)
+            if full_pg_parts
+            else torch.empty(0, dtype=torch.long, device=device)
+        )
+        offsets = torch.arange(P, dtype=torch.long, device=device)
+        parts: list[torch.Tensor] = []
+        if kept_full_pgs.numel() > 0:
+            parts.append((kept_full_pgs.unsqueeze(1) * P + offsets.unsqueeze(0)).reshape(-1))
+        if tail_len > 0:
+            parts.append(torch.arange(num_full * P, L, dtype=torch.long, device=device))
+        if not parts:
+            return torch.empty(0, dtype=torch.long, device=device)
+        return torch.cat(parts)
+
+    if keep_cand_pages == 0:
+        return _materialize_pages([])
+
+    if page_mode != "span" or sem_unit_ids is None or sem_unit_ids.numel() < cand_end_pg * P:
+        top_rel = torch.topk(cand_page_scores, k=keep_cand_pages, largest=True, sorted=False).indices
+        return _materialize_pages(top_rel)
+
+    # Two-level Span-to-Page bounded whole-page allocation (zero magic-number tau/pool7):
+    # 1. Assign each candidate 16-token page uniquely to ONE span uid (majority vote;
+    #    tie-break by uid of highest-scoring token in the page).
+    # 2. Cap each non-system span's Pass-1 claim at `span_cap_pages = keep_cand_pages // ratio`.
+    # 3. Score each span by proportional Top-20% of its `min(m, unit_cap)` best pages.
+    # 4. Pass 1: winning spans claim up to `unit_cap` highest-scoring whole pages.
+    # 5. Pass 2: greedily fill any remaining page budget from leftover pages of capped spans.
+    pg_scores_np = cand_page_scores.detach().float().cpu().numpy()  # [num_cand_pages]
+    tok_scores_np = cand_tok_scores.detach().float().cpu().numpy().reshape(num_cand_pages, P)
+    uids_np = (
+        sem_unit_ids[cand_start_pg * P : cand_end_pg * P]
+        .detach()
+        .cpu()
+        .numpy()
+        .reshape(num_cand_pages, P)
+    )
+
+    groups: dict[int, list[int]] = {}
+    for p_rel in range(num_cand_pages):
+        row_u = uids_np[p_rel]
+        first_u = int(row_u[0])
+        if np.all(row_u == first_u):
+            owner_uid = first_u
+        else:
+            uniq_u, counts = np.unique(row_u, return_counts=True)
+            max_cnt = int(counts.max())
+            tied = uniq_u[counts == max_cnt]
+            if tied.size == 1:
+                owner_uid = int(tied[0])
+            else:
+                row_s = tok_scores_np[p_rel]
+                best_u = int(tied[0])
+                best_s = -1e30
+                for cand_u in tied:
+                    sc_u = float(row_s[row_u == cand_u].max())
+                    if sc_u > best_s:
+                        best_s = sc_u
+                        best_u = int(cand_u)
+                owner_uid = best_u
+        groups.setdefault(owner_uid, []).append(p_rel)
+
+    eff_cap_ratio = int(os.environ.get("MINISGL_PAGE16_CAP_RATIO", str(span_cap_ratio)) or span_cap_ratio)
+    span_cap_pages = max(4, keep_cand_pages // max(1, eff_cap_ratio))
+    hdr_pages = max(0, int(os.environ.get("MINISGL_PAGE16_HDR_PAGES", "0") or 0))
+
+    # Build ranked span entries: (span_score, uid_int, pg_rel_array)
+    span_entries: list[tuple[float, int, np.ndarray]] = []
+    for uid_int, rel_list in groups.items():
+        grp_np = np.asarray(rel_list, dtype=np.int64)
+        vals = pg_scores_np[grp_np]
+        m = int(vals.size)
+        unit_cap = m if uid_int == -1 else span_cap_pages
+        eff_m = min(m, unit_cap)
+        k = max(1, (eff_m + 4) // 5)  # ceil(0.20 * min(m, unit_cap))
+        if k >= m:
+            sc = float(vals.mean())
+        else:
+            sc = float(np.partition(vals, m - k)[m - k :].mean())
+        span_entries.append((sc, uid_int, grp_np))
+
+    span_entries.sort(key=lambda item: item[0], reverse=True)
+    keep_pg_mask = np.zeros(num_cand_pages, dtype=np.bool_)
+    rem_keep = keep_cand_pages
+    leftover_pools: list[np.ndarray] = []
+
+    for _sc, uid_int, grp_np in span_entries:
+        if rem_keep <= 0:
+            break
+        m = int(grp_np.size)
+        unit_cap = m if uid_int == -1 else span_cap_pages
+        alloc = min(m, unit_cap, rem_keep)
+        if alloc >= m:
+            keep_pg_mask[grp_np] = True
+        else:
+            hdr = min(hdr_pages, max(0, alloc // 4))
+            chosen_mask = np.zeros(m, dtype=np.bool_)
+            if hdr > 0:
+                chosen_mask[:hdr] = True
+            body_need = alloc - hdr
+            if body_need > 0:
+                body_vals = pg_scores_np[grp_np[hdr:]]
+                if body_need >= body_vals.size:
+                    chosen_mask[hdr:] = True
+                else:
+                    top_body = np.argpartition(body_vals, body_vals.size - body_need)[
+                        body_vals.size - body_need :
+                    ]
+                    chosen_mask[hdr + top_body] = True
+            keep_pg_mask[grp_np[chosen_mask]] = True
+            leftover_pools.append(grp_np[~chosen_mask])
+        rem_keep -= alloc
+
+    if rem_keep > 0 and leftover_pools:
+        rem_idx = np.concatenate(leftover_pools)
+        if rem_keep >= rem_idx.size:
+            keep_pg_mask[rem_idx] = True
+        else:
+            rem_vals = pg_scores_np[rem_idx]
+            top_rem = np.argpartition(rem_vals, rem_vals.size - rem_keep)[
+                rem_vals.size - rem_keep :
+            ]
+            keep_pg_mask[rem_idx[top_rem]] = True
+
+    chosen_rel = np.flatnonzero(keep_pg_mask)
+    return _materialize_pages(chosen_rel)
+
+
 def select_semantic_keep_1d(
     physical_cached_len: int,
     cand_indices: torch.Tensor,
@@ -589,22 +789,34 @@ class SessionSemSegTracker:
         self,
         sem_unit_ids: torch.Tensor,
         spans_meta: list[tuple[str, int, int, bool, int]],
-        span_sums_cpu: torch.Tensor,
+        span_sums_cpu: torch.Tensor | None,
     ) -> None:
-        """Update ``sem_unit_ids`` in-place from a prefill chunk's message span hidden sums."""
-        sums_np = span_sums_cpu.numpy() if span_sums_cpu.numel() > 0 else None
+        """Update ``sem_unit_ids`` in-place from a prefill chunk's message spans."""
+        needs_hidden = self.history_grouping in {"semseg_47d", "semseg_centered"}
+        sums_np = (
+            span_sums_cpu.numpy()
+            if (span_sums_cpu is not None and span_sums_cpu.numel() > 0)
+            else None
+        )
         for idx, (role, phys_start, phys_end, is_complete, tok_cnt) in enumerate(spans_meta):
-            if tok_cnt <= 0 or sums_np is None:
+            if tok_cnt <= 0:
                 continue
-            cur_sum = sums_np[idx]  # [3, H] float32
-            if role == "continuation" and self._pending_sum is None and tok_cnt <= 4:
+            if needs_hidden and sums_np is None:
+                continue
+            cur_sum = sums_np[idx] if sums_np is not None else None  # [3, H] float32 or None
+            has_pending = self._pending_cnt > 0
+            if role == "continuation" and not has_pending and tok_cnt <= 4:
                 # Trailing closing tag / newline (e.g. `<|im_end|>\n`) after a max_tokens-capped decode
                 if phys_end > phys_start:
                     sem_unit_ids[phys_start:phys_end] = self.cur_seg_id
                 continue
-            if self._pending_sum is not None and (role == "continuation" or role == self._pending_role):
+            if has_pending and (role == "continuation" or role == self._pending_role):
                 use_role = self._pending_role or "assistant"
-                total_sum = self._pending_sum + cur_sum
+                total_sum = (
+                    (self._pending_sum + cur_sum)
+                    if (self._pending_sum is not None and cur_sum is not None)
+                    else cur_sum
+                )
                 total_cnt = self._pending_cnt + tok_cnt
             else:
                 use_role = "assistant" if role == "continuation" else role
@@ -612,7 +824,11 @@ class SessionSemSegTracker:
                 total_cnt = tok_cnt
 
             if is_complete:
-                vecs = self._mean_to_norm_vecs(total_sum, total_cnt)
+                vecs = (
+                    self._mean_to_norm_vecs(total_sum, total_cnt)
+                    if (needs_hidden and total_sum is not None)
+                    else []
+                )
                 seg_id = self.ingest_hidden_span(total_cnt, vecs, use_role)
                 # Container-Aware Bimodal Guardrail #1: trigger STRICTLY on single non-system
                 # oversized data messages (L_msg > tau), NEVER on cumulative segment length and
@@ -626,7 +842,7 @@ class SessionSemSegTracker:
                     )
                     else seg_id
                 )
-                if self._pending_sum is not None:
+                if has_pending:
                     unassigned = sem_unit_ids == UNASSIGNED_SEM_UNIT_ID
                     if unassigned.any():
                         sem_unit_ids[unassigned] = stamp_id
@@ -637,7 +853,7 @@ class SessionSemSegTracker:
                 self._pending_cnt = 0
             else:
                 self._pending_role = use_role
-                self._pending_sum = total_sum.copy()
+                self._pending_sum = total_sum.copy() if total_sum is not None else None
                 self._pending_cnt = total_cnt
                 if phys_end > phys_start:
                     sem_unit_ids[phys_start:phys_end] = UNASSIGNED_SEM_UNIT_ID
@@ -649,15 +865,23 @@ class SessionSemSegTracker:
         decode_cnt: int,
     ) -> int | None:
         """Finalize an assistant decode turn (or flush pending decode before compaction)."""
+        needs_hidden = self.history_grouping in {"semseg_47d", "semseg_centered"}
         total_sum = self._pending_sum
         total_cnt = self._pending_cnt
         use_role = self._pending_role or "assistant"
-        if decode_sum is not None and decode_cnt > 0:
-            total_sum = decode_sum if total_sum is None else (total_sum + decode_sum)
+        if decode_cnt > 0:
+            if decode_sum is not None:
+                total_sum = decode_sum if total_sum is None else (total_sum + decode_sum)
             total_cnt += int(decode_cnt)
-        if total_sum is None or total_cnt <= 0:
+        if total_cnt <= 0:
             return None
-        vecs = self._mean_to_norm_vecs(total_sum, total_cnt)
+        if needs_hidden and total_sum is None:
+            return None
+        vecs = (
+            self._mean_to_norm_vecs(total_sum, total_cnt)
+            if (needs_hidden and total_sum is not None)
+            else []
+        )
         seg_id = self.ingest_hidden_span(total_cnt, vecs, use_role)
         unassigned = sem_unit_ids == UNASSIGNED_SEM_UNIT_ID
         if unassigned.any():
@@ -819,6 +1043,10 @@ class NativeSemSegEvictionPlan:
     score_k: int = 0
     ep_cap_ratio: int = 0
     ep_header: int = 24
+    page_block_size: int = 1
+    page_mode: str = "none"
+    page_agg: str = "top4_mean"
+    span_cap_ratio: int = 4
     requires_page_size_one: bool = True
     requires_logical_positions: bool = False
     requires_kv_view: bool = True
@@ -828,6 +1056,13 @@ class NativeSemSegEvictionPlan:
     requires_semantic_segments: bool = True
     shared_index_across_layers_heads: bool = True
     uses_shared_layer_aggregation: bool = True
+
+    @property
+    def requires_hidden_states(self) -> bool:
+        return self.requires_semantic_segments and self.history_grouping in {
+            "semseg_47d",
+            "semseg_centered",
+        }
 
     @property
     def requires_per_stage_queries(self) -> bool:
@@ -858,6 +1093,70 @@ class NativeSemSegEvictionPlan:
         if L <= self.budget:
             return torch.arange(L, dtype=torch.long, device=device)
         pin_prefix = int(os.environ.get("MINISGL_PIN_PREFIX_TOKENS", "0") or 0)
+
+        if self.page_block_size > 1:
+            P = int(self.page_block_size)
+            budget_pages = max(1, int(self.budget) // P)
+            num_full = L // P
+            tail_len = L % P
+            total_pages = num_full + (1 if tail_len > 0 else 0)
+            if total_pages <= budget_pages:
+                return torch.arange(L, dtype=torch.long, device=device)
+            prefix_toks = max(self.sink_tokens, pin_prefix)
+            sink_pages = (prefix_toks + P - 1) // P if prefix_toks > 0 else 0
+            recent_rem = max(0, self.recent_tokens - tail_len)
+            recent_full_pages = (recent_rem + P - 1) // P if recent_rem > 0 else 0
+            cand_start_pg = min(sink_pages, num_full)
+            cand_end_pg = max(cand_start_pg, num_full - recent_full_pages)
+            num_cand_pages = cand_end_pg - cand_start_pg
+            mandatory_pages = cand_start_pg + (num_full - cand_end_pg) + (1 if tail_len > 0 else 0)
+            if num_cand_pages <= 0 or mandatory_pages >= budget_pages:
+                return select_page_aligned_keep_1d(
+                    physical_cached_len=L,
+                    budget=self.budget,
+                    page_size=P,
+                    sink_pages=sink_pages,
+                    recent_full_pages=recent_full_pages,
+                    cand_page_scores=torch.empty(0, dtype=torch.float32, device=device),
+                    cand_tok_scores=torch.empty(0, dtype=torch.float32, device=device),
+                    sem_unit_ids=sem_unit_ids,
+                    page_mode=self.page_mode,
+                    span_cap_ratio=self.span_cap_ratio,
+                )
+            cand = torch.arange(cand_start_pg * P, cand_end_pg * P, dtype=torch.long, device=device)
+            acc_scores: torch.Tensor | None = None
+            valid_layers = 0
+            for v in views_iter:
+                s = _compute_layer_shared_scores(
+                    v,
+                    cand,
+                    anchor_budget=self.anchor_budget,
+                    query_group_pooling=self.query_group_pooling,
+                    stage_fusion=self.stage_fusion,
+                    query_score_mode=self.query_score_mode,
+                )
+                if s is not None:
+                    acc_scores = s if acc_scores is None else (acc_scores + s)
+                    valid_layers += 1
+            if acc_scores is None or valid_layers == 0:
+                return torch.arange(L, dtype=torch.long, device=device)
+            cand_tok_scores = acc_scores / valid_layers
+            cand_page_scores = _aggregate_page_scores(
+                cand_tok_scores.view(num_cand_pages, P), page_agg=self.page_agg
+            )
+            return select_page_aligned_keep_1d(
+                physical_cached_len=L,
+                budget=self.budget,
+                page_size=P,
+                sink_pages=sink_pages,
+                recent_full_pages=recent_full_pages,
+                cand_page_scores=cand_page_scores,
+                cand_tok_scores=cand_tok_scores,
+                sem_unit_ids=sem_unit_ids,
+                page_mode=self.page_mode,
+                span_cap_ratio=self.span_cap_ratio,
+            )
+
         mandatory = _mandatory_indices(L, self.sink_tokens, self.recent_tokens, pin_prefix, device)
         if mandatory.numel() >= self.budget:
             return mandatory[: self.budget]
@@ -865,7 +1164,7 @@ class NativeSemSegEvictionPlan:
         if cand.numel() == 0:
             return mandatory
 
-        acc_scores: torch.Tensor | None = None
+        acc_scores = None
         valid_layers = 0
         for v in views_iter:
             s = _compute_layer_shared_scores(

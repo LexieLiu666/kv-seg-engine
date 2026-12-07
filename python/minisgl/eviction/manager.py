@@ -873,6 +873,18 @@ class EvictionManager:
         if self._last_rev_stats is not None:
             event["rev_stats"] = self._last_rev_stats
             self._last_rev_stats = None
+        if req.retained_positions is not None and len(req.retained_positions) > 0:
+            n_ret = int(len(req.retained_positions))
+            p16_pinned = int(torch.unique(req.retained_positions // 16).numel())
+            p16_ideal = (n_ret + 15) // 16
+            p32_pinned = int(torch.unique(req.retained_positions // 32).numel())
+            p32_ideal = (n_ret + 31) // 32
+            event["page16_pinned_pages"] = p16_pinned
+            event["page16_ideal_pages"] = p16_ideal
+            event["page16_bloat"] = round((p16_pinned * 16.0) / max(1, n_ret), 4)
+            event["page32_pinned_pages"] = p32_pinned
+            event["page32_ideal_pages"] = p32_ideal
+            event["page32_bloat"] = round((p32_pinned * 32.0) / max(1, n_ret), 4)
         with (debug_dir / "compact_events.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, sort_keys=True) + "\n")
 

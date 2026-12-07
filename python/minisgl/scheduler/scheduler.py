@@ -553,7 +553,9 @@ class Scheduler(SchedulerIOMixin):
 
     def _free_req_resources(self, req: Req) -> None:
         self.engine.query_ring.reset(req.table_idx)
-        if getattr(self.engine, "hidden_tap_enabled", False):
+        if getattr(self.engine, "semseg_spans_enabled", False) or getattr(
+            self.engine, "hidden_tap_enabled", False
+        ):
             self.engine.reset_decode_hidden(req.table_idx)
         self.table_manager.free(req.table_idx)
         self.cache_manager.free_req_pages(req)
@@ -596,7 +598,11 @@ class Scheduler(SchedulerIOMixin):
             n_spans = len(req_meta)
             if n_spans <= 0:
                 continue
-            span_sums = stacked_cpu[row_offset : row_offset + n_spans]
+            span_sums = (
+                stacked_cpu[row_offset : row_offset + n_spans]
+                if stacked_cpu is not None
+                else None
+            )
             row_offset += n_spans
             tracker = self._get_or_create_semseg_tracker(req)
             if tracker is None:
@@ -608,7 +614,10 @@ class Scheduler(SchedulerIOMixin):
             tracker.ingest_prefill_spans(req.sem_unit_ids, req_meta, span_sums)
 
     def _finalize_decode_semseg(self, req: Req) -> None:
-        if not getattr(self.engine, "hidden_tap_enabled", False):
+        if not (
+            getattr(self.engine, "semseg_spans_enabled", False)
+            or getattr(self.engine, "hidden_tap_enabled", False)
+        ):
             return
         tracker = self._get_or_create_semseg_tracker(req)
         if tracker is None:
@@ -638,9 +647,10 @@ class Scheduler(SchedulerIOMixin):
         finished: bool,
     ) -> TokenizerErrorMsg | None:
         should_compact = self.eviction_manager.should_compact(req, finished=finished)
-        if getattr(self.engine, "hidden_tap_enabled", False) and (
-            finished or (should_compact and req.generated_len >= 64)
-        ):
+        if (
+            getattr(self.engine, "semseg_spans_enabled", False)
+            or getattr(self.engine, "hidden_tap_enabled", False)
+        ) and (finished or (should_compact and req.generated_len >= 64)):
             self._finalize_decode_semseg(req)
         probe_q_by_layer = None
         if should_compact and getattr(self.eviction_manager.plan, "requires_summary_probe", False):

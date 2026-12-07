@@ -100,11 +100,14 @@ class Engine:
         post_free_memory = self._sync_get_memory()[0]
         logger.info_rank0(f"Free memory after initialization: {mem_GB(post_free_memory)}")
 
-        # ======================= Hidden-state tap for Semantic Segmentation (plan-driven) ===============
+        # ======================= Hidden-state tap & CPU span parsing (plan-driven) ===============
         eviction_plan_name = getattr(config, "eviction_plan", "identity")
+        self.semseg_spans_enabled = False
         self.hidden_tap_enabled = False
         self._decode_hidden_sum: torch.Tensor | None = None
         self._decode_hidden_cnt: torch.Tensor | None = None
+        self._decode_span_cnt: list[int] | None = None
+        need_semseg_spans = False
         need_hidden_tap = False
         if isinstance(eviction_plan_name, str) and eviction_plan_name.strip().lower() not in {
             "",
@@ -116,35 +119,52 @@ class Engine:
                 from minisgl.eviction import create_eviction_plan
 
                 _plan_probe = create_eviction_plan(eviction_plan_name)
-                need_hidden_tap = bool(getattr(_plan_probe, "requires_semantic_segments", False))
+                need_semseg_spans = bool(getattr(_plan_probe, "requires_semantic_segments", False))
+                if need_semseg_spans:
+                    need_hidden_tap = bool(
+                        getattr(
+                            _plan_probe,
+                            "requires_hidden_states",
+                            getattr(_plan_probe, "history_grouping", "semseg_47d")
+                            in {"semseg_47d", "semseg_centered"},
+                        )
+                    )
             except Exception as _exc:
                 logger.warning_rank0(
                     f"Failed to probe eviction plan {eviction_plan_name!r} for hidden tap: {_exc}"
                 )
-        if need_hidden_tap:
-            inner_model = getattr(self.model, "model", None)
-            if inner_model is not None and hasattr(inner_model, "enable_hidden_tap"):
-                max_decode_bs = max(config.max_running_req, config.cuda_graph_max_bs or 256)
-                tap_layers = inner_model.enable_hidden_tap(
-                    max_decode_bs=max_decode_bs,
-                    device=self.device,
-                    dtype=self.dtype,
-                )
-                num_depths = len(tap_layers)
-                self._decode_hidden_sum = torch.zeros(
-                    (config.max_running_req + 1, num_depths, config.model_config.hidden_size),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                self._decode_hidden_cnt = torch.zeros(
-                    (config.max_running_req + 1,),
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                self.hidden_tap_enabled = True
+        if need_semseg_spans:
+            self.semseg_spans_enabled = True
+            if need_hidden_tap:
+                inner_model = getattr(self.model, "model", None)
+                if inner_model is not None and hasattr(inner_model, "enable_hidden_tap"):
+                    max_decode_bs = max(config.max_running_req, config.cuda_graph_max_bs or 256)
+                    tap_layers = inner_model.enable_hidden_tap(
+                        max_decode_bs=max_decode_bs,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                    num_depths = len(tap_layers)
+                    self._decode_hidden_sum = torch.zeros(
+                        (config.max_running_req + 1, num_depths, config.model_config.hidden_size),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    self._decode_hidden_cnt = torch.zeros(
+                        (config.max_running_req + 1,),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    self.hidden_tap_enabled = True
+                    logger.info_rank0(
+                        f"Enabled 47D SemSeg 3-depth hidden tap on layers {tap_layers} "
+                        f"(CUDA-Graph safe, max_decode_bs={max_decode_bs})"
+                    )
+            if not self.hidden_tap_enabled:
+                self._decode_span_cnt = [0] * (config.max_running_req + 1)
                 logger.info_rank0(
-                    f"Enabled 47D SemSeg 3-depth hidden tap on layers {tap_layers} "
-                    f"(CUDA-Graph safe, max_decode_bs={max_decode_bs})"
+                    f"Enabled CPU-only message span tracking for plan {eviction_plan_name!r} "
+                    "(GPU hidden tap disabled: 0 GPU overhead)"
                 )
 
         # ======================= Graph capture initialization ========================
@@ -250,28 +270,59 @@ class Engine:
         return min_free_memory, max_free_memory
 
     def reset_decode_hidden(self, table_idx: int) -> None:
-        if not self.hidden_tap_enabled:
-            return
-        assert self._decode_hidden_sum is not None and self._decode_hidden_cnt is not None
-        self._decode_hidden_sum[table_idx].zero_()
-        self._decode_hidden_cnt[table_idx] = 0
+        if self.hidden_tap_enabled:
+            assert self._decode_hidden_sum is not None and self._decode_hidden_cnt is not None
+            self._decode_hidden_sum[table_idx].zero_()
+            self._decode_hidden_cnt[table_idx] = 0
+        elif self._decode_span_cnt is not None and 0 <= table_idx < len(self._decode_span_cnt):
+            self._decode_span_cnt[table_idx] = 0
 
     def pop_decode_hidden_sum(self, table_idx: int):
-        """Return (sum_np [3, H], count) for a request's accumulated decode hidden states and reset."""
-        if not self.hidden_tap_enabled:
-            return None, 0
-        assert self._decode_hidden_sum is not None and self._decode_hidden_cnt is not None
-        cnt = int(self._decode_hidden_cnt[table_idx].item())
-        if cnt <= 0:
-            return None, 0
-        sum_np = self._decode_hidden_sum[table_idx].to("cpu").numpy()
-        self._decode_hidden_sum[table_idx].zero_()
-        self._decode_hidden_cnt[table_idx] = 0
-        return sum_np, cnt
+        """Return (sum_np [3, H] or None, count) for a request's accumulated decode steps and reset."""
+        if self.hidden_tap_enabled:
+            assert self._decode_hidden_sum is not None and self._decode_hidden_cnt is not None
+            cnt = int(self._decode_hidden_cnt[table_idx].item())
+            if cnt <= 0:
+                return None, 0
+            sum_np = self._decode_hidden_sum[table_idx].to("cpu").numpy()
+            self._decode_hidden_sum[table_idx].zero_()
+            self._decode_hidden_cnt[table_idx] = 0
+            return sum_np, cnt
+        if self._decode_span_cnt is not None and 0 <= table_idx < len(self._decode_span_cnt):
+            cnt = int(self._decode_span_cnt[table_idx])
+            self._decode_span_cnt[table_idx] = 0
+            return None, cnt
+        return None, 0
 
     def _collect_hidden_taps(self, batch: Batch) -> Any:
-        if not self.hidden_tap_enabled:
+        if not self.semseg_spans_enabled:
             return None
+        if not self.hidden_tap_enabled:
+            if batch.is_decode:
+                if self._decode_span_cnt is not None:
+                    for r in batch.reqs:
+                        if 0 <= r.table_idx < len(self._decode_span_cnt):
+                            self._decode_span_cnt[r.table_idx] += 1
+                return None
+            from minisgl.eviction.semseg import SessionSemSegTracker
+
+            per_req_meta: list[list[tuple[str, int, int, bool, int]]] = []
+            for req in batch.reqs:
+                ext_len = req.extend_len
+                phys_base = req.physical_cached_len
+                if ext_len <= 0:
+                    per_req_meta.append([])
+                    continue
+                toks = req.input_ids[phys_base : phys_base + ext_len].tolist()
+                raw_spans = SessionSemSegTracker.split_qwen3_messages(toks)
+                req_meta: list[tuple[str, int, int, bool, int]] = []
+                for role, s, e, is_comp in raw_spans:
+                    if e <= s:
+                        continue
+                    req_meta.append((role, phys_base + s, phys_base + e, is_comp, e - s))
+                per_req_meta.append(req_meta)
+            return (per_req_meta, None)
+
         inner_model = getattr(self.model, "model", None)
         if inner_model is None:
             return None
@@ -300,7 +351,7 @@ class Engine:
 
         num_depths = len(prefill_taps)
         hidden_size = prefill_taps[0].shape[-1]
-        per_req_meta: list[list[tuple[str, int, int, bool, int]]] = []
+        per_req_meta = []
         span_gpu_rows: list[torch.Tensor] = []
         offset = 0
         for req in batch.reqs:
@@ -311,7 +362,7 @@ class Engine:
                 continue
             toks = req.input_ids[phys_base : phys_base + ext_len].tolist()
             raw_spans = SessionSemSegTracker.split_qwen3_messages(toks)
-            req_meta: list[tuple[str, int, int, bool, int]] = []
+            req_meta = []
             for role, s, e, is_comp in raw_spans:
                 if e <= s:
                     continue
