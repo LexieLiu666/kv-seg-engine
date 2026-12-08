@@ -264,6 +264,12 @@ class FlashInferBackend(BaseAttnBackend):
         if (overriden_value := ENV.FLASHINFER_USE_TENSOR_CORES.value) is not None:
             logger.warning(f"Overriding FlashInfer tensor core usage to {overriden_value}")
             return overriden_value
+        if self.page_size > 1:
+            # FlashInfer FA2 tensor-core decode with page_size > 1 breaks page_size=1
+            # numerical parity and degrades multi-turn accuracy (Blind-100 B=5120:
+            # 17% vs 31%, McNemar p=0.0043), whereas CUDA-core decode is bit-exact
+            # across page_size=1 vs page_size=16 at matching latency (bs=1..16).
+            return False
         GQA = self.config.num_qo_heads // self.config.num_kv_heads
         return GQA >= 4
 
