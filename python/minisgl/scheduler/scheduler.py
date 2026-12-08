@@ -530,9 +530,9 @@ class Scheduler(SchedulerIOMixin):
                 )
                 return
             if req is not None:
-                self.cache_manager.free_req_pages(req)
-                self.table_manager.free(req.table_idx)
-            self.eviction_manager.free_session_reversible_state(msg.session_id)
+                self._free_req_resources(req)
+            else:
+                self.eviction_manager.free_session_reversible_state(msg.session_id)
             self.send_result(
                 [DetokenizeMsg(uid=msg.uid, next_token=self.eos_token_id, finished=True)]
             )

@@ -89,8 +89,7 @@ class LLM(Scheduler):
 
     def close_sessions(self) -> None:
         for req in self.session_manager.close_all_parked():
-            self.cache_manager.free_req_pages(req)
-            self.table_manager.free(req.table_idx)
+            self._free_req_resources(req)
 
     def generate(
         self,
