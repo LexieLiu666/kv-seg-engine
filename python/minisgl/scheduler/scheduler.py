@@ -574,7 +574,12 @@ class Scheduler(SchedulerIOMixin):
 
             ckpt = os.environ.get("MINISGL_SEMSEG_CKPT") or str(DEFAULT_47D_CKPT)
             tau = int(getattr(self.eviction_manager.plan, "bimodal_container_tau", 0) or 0)
-            grouping = str(getattr(self.eviction_manager.plan, "history_grouping", "semseg_47d"))
+            default_grouping = (
+                "semseg_47d"
+                if getattr(self.engine, "hidden_tap_enabled", False)
+                else "turn"
+            )
+            grouping = str(getattr(self.eviction_manager.plan, "history_grouping", default_grouping))
             # Derive deterministic task-stable seed (ignore trailing millisecond timestamp if present)
             sid_parts = str(req.session_id).split(":")
             seed_key = next((p for p in sid_parts if p.startswith("multi_turn_")), str(req.session_id))

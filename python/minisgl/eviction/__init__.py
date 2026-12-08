@@ -49,9 +49,15 @@ def create_eviction_plan(name: str) -> EvictionPlan:
             kwargs["budget"] = budget
         return StageQSnapKVEvictionPlan(name=normalized, **kwargs)
 
-    if method in {"agentkv_stageqmax", "agentkv-stageqmax", "agentkv_stageqmax_pool7"}:
+    if method in {
+        "agentkv_stageqmax",
+        "agentkv-stageqmax",
+        "agentkv_stageqmax_pool7",
+        "agentkv_sys_stageqmax",
+    }:
         # A3 Symmetric Cross-Ablation: Per-Head AgentKV upgraded with StageQ-max 4-stage max
-        # envelope + recent_tokens=128 (+ optional pool7) to isolate shared-index vs scoring.
+        # envelope + recent_tokens=128 (+ optional system prefix protection / pool7).
+        is_sys = "sys" in method
         kwargs = dict(
             anchor_budget=32,
             num_stages=4,
@@ -61,6 +67,8 @@ def create_eviction_plan(name: str) -> EvictionPlan:
             pooling_kernel_size=7 if method.endswith("pool7") else 1,
             sink_tokens=16,
             query_group_pooling="mean",
+            protect_system=is_sys,
+            requires_semantic_segments=is_sys,
         )
         if budget is not None:
             kwargs["budget"] = budget

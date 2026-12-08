@@ -30,6 +30,7 @@ class SnapKVEvictionPlan:
     summary_probe_mode: str = "append"
     protect_system: bool = False
     requires_semantic_segments: bool = False
+    history_grouping: str = "turn"
     requires_page_size_one: bool = True
     requires_logical_positions: bool = False
     requires_kv_view: bool = True
