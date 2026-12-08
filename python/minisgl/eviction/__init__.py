@@ -133,6 +133,12 @@ def create_eviction_plan(name: str) -> EvictionPlan:
         kwargs = {"budget": budget} if budget is not None else {}
         return SharedTokenEvictionPlan(name=normalized, **kwargs)
 
+    if method in {"token_p16_pinned", "token-p16-pinned"}:
+        kwargs = {"page_block_size": 16}
+        if budget is not None:
+            kwargs["budget"] = budget
+        return SharedTokenEvictionPlan(name=normalized, **kwargs)
+
     if method in {"semseg", "native_mlp"}:
         kwargs = {"budget": budget} if budget is not None else {}
         return NativeSemSegEvictionPlan(name=normalized, **kwargs)

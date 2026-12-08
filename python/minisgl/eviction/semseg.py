@@ -1020,6 +1020,7 @@ class SharedTokenEvictionPlan:
     observation_window: int = 8
     recent_tokens: int = 128
     query_group_pooling: str = "mean"
+    page_block_size: int = 1
     requires_page_size_one: bool = True
     requires_logical_positions: bool = False
     requires_kv_view: bool = True
@@ -1063,7 +1064,25 @@ class SharedTokenEvictionPlan:
         cand_scores = acc_scores / valid_layers
         keep_cand_k = min(self.budget - int(mandatory.numel()), int(cand.numel()))
         keep_local = torch.topk(cand_scores, k=keep_cand_k, largest=True, sorted=False).indices
-        return torch.sort(torch.cat([mandatory, cand[keep_local]])).values
+        keep_toks = torch.sort(torch.cat([mandatory, cand[keep_local]])).values
+        if self.page_block_size > 1:
+            P = int(self.page_block_size)
+            num_full = L // P
+            tail_len = L % P
+            full_toks = keep_toks[keep_toks < num_full * P]
+            pinned_full_pgs = (
+                torch.unique(torch.div(full_toks, P, rounding_mode="floor"))
+                if full_toks.numel() > 0
+                else torch.empty(0, dtype=torch.long, device=device)
+            )
+            offsets = torch.arange(P, dtype=torch.long, device=device)
+            parts: list[torch.Tensor] = []
+            if pinned_full_pgs.numel() > 0:
+                parts.append((pinned_full_pgs.unsqueeze(1) * P + offsets.unsqueeze(0)).reshape(-1))
+            if tail_len > 0:
+                parts.append(torch.arange(num_full * P, L, dtype=torch.long, device=device))
+            return torch.cat(parts) if parts else torch.empty(0, dtype=torch.long, device=device)
+        return keep_toks
 
     def select_shared_from_views(
         self,
